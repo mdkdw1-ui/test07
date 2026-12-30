@@ -17,7 +17,7 @@ class MainActivity : Activity() {
         val root = ScrollView(this)
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 40, 40, 40) }
         root.addView(col)
-        col.addView(TextView(this).apply { text = "제2의나라 자동누르기 1.04"; textSize = 20f })
+        col.addView(TextView(this).apply { text = "제2의나라 자동누르기 1.05"; textSize = 20f })
         statusView = TextView(this); col.addView(statusView)
         col.addView(TextView(this).apply {
             text = "1) 접근성 켜기  2) 오버레이 허용  3) 시작 눌러 화면공유 허용 후 게임으로 가세요.\n" +
@@ -49,6 +49,19 @@ class MainActivity : Activity() {
             setOnClickListener {
                 startService(Intent(this@MainActivity, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
                 refreshStatus()
+            }
+        })
+        col.addView(Button(this).apply {
+            text = "탭 테스트 (화면 가운데 누르기)"
+            setOnClickListener {
+                val svc = TapAccessibilityService.instance
+                if (svc == null) Toast.makeText(this@MainActivity, "접근성이 꺼져 있습니다", Toast.LENGTH_SHORT).show()
+                else {
+                    val b = windowManager.currentWindowMetrics.bounds
+                    svc.tap(b.width() / 2f, b.height() / 2f)
+                    Toast.makeText(this@MainActivity, "가운데 탭 실행", Toast.LENGTH_SHORT).show()
+                    LogBus.add("탭 테스트 실행")
+                }
             }
         })
         col.addView(Button(this).apply {

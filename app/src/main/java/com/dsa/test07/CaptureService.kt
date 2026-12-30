@@ -36,6 +36,9 @@ class CaptureService : Service() {
     private var overlayBtn: LinearLayout? = null
     private var pauseBtn: Button? = null
     private var statusTv: TextView? = null
+    private var metricsTv: TextView? = null
+    private var lastAnyTap = 0L
+    private val metrics = mutableMapOf<String, String>()
     private val markers = mutableListOf<View>()
     var adjusting = false
 
@@ -136,20 +139,21 @@ class CaptureService : Service() {
                 // 무기칸: 테두리 색만으로는 누르지 않음. 활성화 글로우(밝기+채도 동시)가 강할 때만
                 val ratio = when { roi.head -> blueRatio; roi.weapon -> brightRatio; else -> vividRatio }
                 val active = when {
-                    roi.head -> blueRatio >= min(threshold * 0.45f, 0.08f)
+                    roi.head -> blueRatio >= 0.04f
                     roi.weapon -> brightRatio >= max(threshold * 2.2f, 0.40f) && vividRatio >= 0.50f
-                    else -> vividRatio >= threshold * 0.6f || pinkRatio >= 0.08f
+                    else -> vividRatio >= threshold * 0.4f || pinkRatio >= 0.04f
                 }
                 if (now - lastLog >= 2000) {
                     Handler(Looper.getMainLooper()).post {
                         LogBus.add("${roi.label} 채도${(vividRatio*100).toInt()}% 밝음${(brightRatio*100).toInt()}% 파랑${(blueRatio*100).toInt()}% 분홍${(pinkRatio*100).toInt()}% ${if (active) "활성" else "대기"}")
                     }
                 }
-                val prev = wasActive[roi.id] ?: false
                 wasActive[roi.id] = active
-                // 색이 새로 들어온 순간(상승) 또는 쿨다운 지난 뒤 계속 켜져 있으면 탭
+                metrics[roi.id] = "${roi.label} ${when { roi.head -> "하늘" + (blueRatio*100).toInt(); roi.id == "purple_big" -> "분홍" + (pinkRatio*100).toInt(); else -> "밝음" + (brightRatio*100).toInt() }}%${if (active) "●" else ""}"
+                // 활성화가 유지되는 동안 쿨다운마다 다시 탭. 동시 탭 충돌 방지로 전체 간격 300ms
                 val last = lastTap[roi.id] ?: 0L
-                if (active && (!prev || now - last >= cooldown * 2) && now - last >= cooldown && !(roi.weapon && weaponTappedThisFrame)) {
+                if (active && now - last >= cooldown && now - lastAnyTap >= 300 && !(roi.weapon && weaponTappedThisFrame)) {
+                    lastAnyTap = now
                     if (roi.weapon) weaponTappedThisFrame = true
                     lastTap[roi.id] = now
                     val tx = roi.x * screenW; val ty = roi.y * screenH
@@ -159,6 +163,10 @@ class CaptureService : Service() {
                         else { svc.tap(tx, ty); LogBus.add("${roi.label} 눌림 (${(ratio * 100).toInt()}%)") }
                     }
                 }
+            }
+            if (now - lastLog >= 500) {
+                val text = metrics.values.joinToString("  ")
+                Handler(Looper.getMainLooper()).post { metricsTv?.text = text }
             }
             if (now - lastLog >= 2000) lastLog = now
         } finally { image.close() }
@@ -191,6 +199,16 @@ class CaptureService : Service() {
         val pause = bigBtn("⏸ 멈춤", 0xFFFFEB3B.toInt()) { togglePause() }
         pauseBtn = pause
         val stop = bigBtn("■ 중단", 0xFFFF8A80.toInt()) { stopAll(); stopSelf() }
+        val metricsView = TextView(this).apply {
+            text = "수치 대기"; textSize = 9f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            setShadowLayer(4f, 1f, 1f, Color.BLACK)
+        }
+        metricsTv = metricsView
+        val tapTest = bigBtn("탭테스트", 0xFF80D8FF.toInt()) {
+            val svc = TapAccessibilityService.instance
+            if (svc == null) LogBus.add("탭 테스트 실패: 접근성 꺼짐")
+            else { svc.tap(screenW * 0.74f, screenH * 0.48f); LogBus.add("탭 테스트: 분홍보라 위치") }
+        }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(pause, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
@@ -202,15 +220,18 @@ class CaptureService : Service() {
                 setColor(0x99000000.toInt()); cornerRadius = 20f; setStroke(3, Color.WHITE)
             }
             setPadding(8, 4, 8, 8)
-            addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 34))
+            addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 30))
+            addView(metricsView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 26))
             addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(tapTest, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 44))
         }
         overlayBtn = box
         val landscape = screenW > screenH
-        val bw = if (landscape) 380 else 320; val bh = if (landscape) 118 else 110
+        val bw = if (landscape) 460 else 360; val bh = if (landscape) 168 else 160
         val saved = RoiStore.overlayPos(this)
         wm.addView(box, overlayParams(saved?.first ?: 24, saved?.second ?: if (landscape) 24 else 120, bw, bh))
-        attachLongDrag(box); attachLongDrag(status); attachLongDrag(pause); attachLongDrag(stop)
+        attachLongDrag(box); attachLongDrag(status); attachLongDrag(pause); attachLongDrag(stop); attachLongDrag(tapTest)
+        refreshMarkers()
     }
 
     // 롱탭(400ms) 후 끌어서 오버레이 이동, 위치 저장. 짧은 탭은 버튼 클릭 그대로
@@ -264,33 +285,34 @@ class CaptureService : Service() {
         val wm = getSystemService(WindowManager::class.java)
         val landscape = screenW > screenH
         val params = btn.layoutParams as? WindowManager.LayoutParams ?: return
-        params.width = if (landscape) 380 else 320
-        params.height = if (landscape) 118 else 110
+        params.width = if (landscape) 460 else 360
+        params.height = if (landscape) 168 else 160
         if (RoiStore.overlayPos(this) == null) { params.x = 24; params.y = if (landscape) 24 else 120 }
         try { wm.updateViewLayout(btn, params) } catch (e: Exception) {}
-        if (adjusting) refreshMarkers()
+        refreshMarkers()
     }
 
     private fun refreshMarkers() {
         val wm = getSystemService(WindowManager::class.java)
         markers.forEach { try { wm.removeView(it) } catch (e: Exception) {} }
         markers.clear()
-        if (!adjusting || !Settings.canDrawOverlays(this)) { LogBus.add("위치 조정 끔"); return }
-        LogBus.add("위치 조정 켬: 표시를 끌어 아이콘 위에 맞추세요")
+        if (!running || !Settings.canDrawOverlays(this)) return
+        LogBus.add(if (adjusting) "위치 조정 켬: 표시를 끌어 아이콘 위에 맞추세요" else "감지 위치 표시 중")
         val rois = RoiStore.load(this)
         for (roi in rois) {
             val tv = TextView(this).apply {
-                text = roi.label; setTextColor(Color.WHITE); textSize = 11f
+                text = roi.label; setTextColor(Color.WHITE); textSize = 9f
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
                 setShadowLayer(6f, 2f, 2f, Color.BLACK)
                 background = android.graphics.drawable.GradientDrawable().apply {
                     shape = android.graphics.drawable.GradientDrawable.OVAL
-                    setColor(0xCCFF1744.toInt()); setStroke(6, Color.WHITE)
+                    setColor(if (adjusting) 0xCCFF1744.toInt() else 0x55FF1744); setStroke(4, Color.WHITE)
                 }
                 gravity = Gravity.CENTER
             }
-            val size = if (screenW > screenH) 140 else 130
+            val size = if (adjusting) 120 else 84
             val params = overlayParams((roi.x * screenW).toInt() - size / 2, (roi.y * screenH).toInt() - size / 2, size, size)
+            if (!adjusting) params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             var downX = 0f; var downY = 0f; var startX = 0; var startY = 0
             tv.setOnTouchListener { _, ev ->
                 when (ev.action) {

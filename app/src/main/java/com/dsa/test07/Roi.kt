@@ -7,18 +7,21 @@ data class Roi(val id: String, val label: String, var x: Float, var y: Float, va
 object RoiStore {
     // 사진(가로 화면) 기준 상대좌표 프리셋
     fun defaults() = mutableListOf(
-        Roi("purple_big", "왼쪽 보라", 0.630f, 0.540f),
-        Roi("diamond_blue", "다이아 파랑", 0.720f, 0.540f, weapon = true),
-        Roi("diamond_yellow", "다이아 노랑", 0.810f, 0.540f, weapon = true),
-        Roi("diamond_purple", "다이아 보라(끔)", 0.890f, 0.520f, weapon = true, enabled = false),
-        Roi("head", "머리 게이지", 0.865f, 0.395f, head = true),
+        Roi("purple_big", "분홍보라", 0.740f, 0.480f),
+        Roi("diamond_blue", "무기왼쪽", 0.790f, 0.480f, weapon = true),
+        Roi("diamond_yellow", "무기가운데", 0.830f, 0.480f, weapon = true),
+        Roi("diamond_purple", "무기오른쪽(끔)", 0.870f, 0.480f, weapon = true, enabled = false),
+        Roi("head", "모자얼굴", 0.865f, 0.420f, head = true),
     )
 
     fun load(ctx: Context): MutableList<Roi> {
         val p = ctx.getSharedPreferences("roi", Context.MODE_PRIVATE)
-        // 1.04: 얼굴 좌표 재조정. 이전 저장 좌표가 새 프리셋을 덮지 않게 한 번 초기화
-        val migrated = p.getInt("roi_version", 0) < 2
-        if (migrated) p.edit().putInt("roi_version", 2).remove("head_x").remove("head_y").apply()
+        // 1.05: 전체 화면 사진 기준 좌표 재조정. 옛 저장 좌표 전부 초기화
+        if (p.getInt("roi_version", 0) < 3) {
+            val e = p.edit().putInt("roi_version", 3)
+            defaults().forEach { e.remove(it.id + "_x"); e.remove(it.id + "_y") }
+            e.apply()
+        }
         return defaults().map { r ->
             r.x = p.getFloat(r.id + "_x", r.x); r.y = p.getFloat(r.id + "_y", r.y); r
         }.toMutableList()
