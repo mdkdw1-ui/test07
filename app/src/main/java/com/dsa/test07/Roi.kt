@@ -7,18 +7,18 @@ data class Roi(val id: String, val label: String, var x: Float, var y: Float, va
 object RoiStore {
     // 사진(가로 화면) 기준 상대좌표 프리셋
     fun defaults() = mutableListOf(
-        Roi("purple_big", "분홍보라", 0.740f, 0.530f),
-        Roi("diamond_blue", "무기왼쪽", 0.790f, 0.530f, weapon = true),
-        Roi("diamond_yellow", "무기가운데", 0.830f, 0.530f, weapon = true),
-        Roi("diamond_purple", "무기오른쪽(끔)", 0.870f, 0.530f, weapon = true, enabled = false),
-        Roi("head", "모자얼굴", 0.865f, 0.440f, head = true),
+        Roi("purple_big", "분홍보라", 0.786f, 0.565f),
+        Roi("diamond_blue", "무기왼쪽", 0.842f, 0.565f, weapon = true),
+        Roi("diamond_yellow", "무기가운데", 0.882f, 0.565f, weapon = true),
+        Roi("diamond_purple", "무기오른쪽(끔)", 0.917f, 0.565f, weapon = true, enabled = false),
+        Roi("head", "모자얼굴", 0.945f, 0.400f, head = true),
     )
 
     fun load(ctx: Context): MutableList<Roi> {
         val p = ctx.getSharedPreferences("roi", Context.MODE_PRIVATE)
-        // 1.06: 마커가 아이콘보다 위라 y를 내림. 옛 저장 좌표 전부 초기화
-        if (p.getInt("roi_version", 0) < 4) {
-            val e = p.edit().putInt("roi_version", 4)
+        // 1.07: 전체 화면 사진 기준 아이콘 중심으로 재조정. 옛 저장 좌표 전부 초기화
+        if (p.getInt("roi_version", 0) < 5) {
+            val e = p.edit().putInt("roi_version", 5)
             defaults().forEach { e.remove(it.id + "_x"); e.remove(it.id + "_y") }
             e.apply()
         }

@@ -108,7 +108,7 @@ class CaptureService : Service() {
             for (roi in RoiStore.load(this)) {
                 if (!roi.enabled) continue
                 val cx = (roi.x * w).toInt(); val cy = (roi.y * h).toInt()
-                val rad = if (roi.head || roi.id == "purple_big") max(10, min(w, h) / 24) else max(6, min(w, h) / 40)
+                val rad = if (roi.head || roi.id == "purple_big") max(12, min(w, h) / 18) else max(6, min(w, h) / 40)
                 var total = 0; var vivid = 0; var blue = 0; var bright = 0; var pink = 0
                 var yy = max(0, cy - rad)
                 while (yy < min(h, cy + rad)) {
@@ -125,7 +125,7 @@ class CaptureService : Service() {
                             if (mx > 110 && mx - mn > 70) vivid++
                             if (mx > 200 && mx - mn > 100) bright++
                             if (blueC > 90 && green > 70 && blueC > red + 20 && blueC >= green - 40) blue++ // 하늘색 포함
-                            if (red > 150 && blueC > 90 && red > green + 40 && blueC > green + 10) pink++ // 분홍·보라 글로우
+                            if (red > 130 && blueC > 80 && red > green + 30 && blueC > green + 5) pink++ // 분홍·보라 글로우
                         }
                         xx += 3
                     }
@@ -141,7 +141,7 @@ class CaptureService : Service() {
                 val active = when {
                     roi.head -> blueRatio >= 0.04f
                     roi.weapon -> brightRatio >= max(threshold * 2.2f, 0.40f) && vividRatio >= 0.50f
-                    else -> vividRatio >= threshold * 0.4f || pinkRatio >= 0.04f
+                    else -> vividRatio >= threshold * 0.3f || pinkRatio >= 0.02f
                 }
                 if (now - lastLog >= 2000) {
                     Handler(Looper.getMainLooper()).post {
@@ -207,7 +207,7 @@ class CaptureService : Service() {
         val tapTest = bigBtn("탭테스트", 0xFF80D8FF.toInt()) {
             val svc = TapAccessibilityService.instance
             if (svc == null) LogBus.add("탭 테스트 실패: 접근성 꺼짐")
-            else { svc.tap(screenW * 0.74f, screenH * 0.53f); LogBus.add("탭 테스트: 분홍보라 위치") }
+            else { svc.tap(screenW * 0.786f, screenH * 0.565f); LogBus.add("탭 테스트: 분홍보라 위치") }
         }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -301,12 +301,12 @@ class CaptureService : Service() {
         val rois = RoiStore.load(this)
         for (roi in rois) {
             val tv = TextView(this).apply {
-                text = roi.label; setTextColor(Color.WHITE); textSize = 9f
+                text = roi.label; setTextColor(0xCCFFFFFF.toInt()); textSize = 9f
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
                 setShadowLayer(6f, 2f, 2f, Color.BLACK)
                 background = android.graphics.drawable.GradientDrawable().apply {
                     shape = android.graphics.drawable.GradientDrawable.OVAL
-                    setColor(0x88FF1744.toInt()); setStroke(4, Color.WHITE)
+                    setColor(0x33FF1744.toInt()); setStroke(3, 0x88FFFFFF.toInt())
                 }
                 gravity = Gravity.CENTER
             }
