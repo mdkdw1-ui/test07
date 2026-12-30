@@ -105,8 +105,8 @@ class CaptureService : Service() {
             for (roi in RoiStore.load(this)) {
                 if (!roi.enabled) continue
                 val cx = (roi.x * w).toInt(); val cy = (roi.y * h).toInt()
-                val rad = max(6, min(w, h) / 40)
-                var total = 0; var vivid = 0; var blue = 0; var bright = 0
+                val rad = if (roi.head || roi.id == "purple_big") max(10, min(w, h) / 24) else max(6, min(w, h) / 40)
+                var total = 0; var vivid = 0; var blue = 0; var bright = 0; var pink = 0
                 var yy = max(0, cy - rad)
                 while (yy < min(h, cy + rad)) {
                     var xx = max(0, cx - rad)
@@ -121,7 +121,8 @@ class CaptureService : Service() {
                             // 채도 높고 밝은 픽셀 = 파랑·노랑·보라·빨강·녹색 아이콘
                             if (mx > 110 && mx - mn > 70) vivid++
                             if (mx > 200 && mx - mn > 100) bright++
-                            if (blueC > 120 && blueC > red + 40 && blueC >= green) blue++
+                            if (blueC > 90 && green > 70 && blueC > red + 20 && blueC >= green - 40) blue++ // 하늘색 포함
+                            if (red > 150 && blueC > 90 && red > green + 40 && blueC > green + 10) pink++ // 분홍·보라 글로우
                         }
                         xx += 3
                     }
@@ -131,16 +132,17 @@ class CaptureService : Service() {
                 val vividRatio = vivid.toFloat() / total
                 val brightRatio = bright.toFloat() / total
                 val blueRatio = blue.toFloat() / total
+                val pinkRatio = pink.toFloat() / total
                 // 무기칸: 테두리 색만으로는 누르지 않음. 활성화 글로우(밝기+채도 동시)가 강할 때만
                 val ratio = when { roi.head -> blueRatio; roi.weapon -> brightRatio; else -> vividRatio }
                 val active = when {
-                    roi.head -> blueRatio >= threshold
+                    roi.head -> blueRatio >= min(threshold * 0.45f, 0.08f)
                     roi.weapon -> brightRatio >= max(threshold * 2.2f, 0.40f) && vividRatio >= 0.50f
-                    else -> vividRatio >= threshold
+                    else -> vividRatio >= threshold * 0.6f || pinkRatio >= 0.08f
                 }
                 if (now - lastLog >= 2000) {
                     Handler(Looper.getMainLooper()).post {
-                        LogBus.add("${roi.label} 채도${(vividRatio*100).toInt()}% 밝음${(brightRatio*100).toInt()}% 파랑${(blueRatio*100).toInt()}% ${if (active) "활성" else "대기"}")
+                        LogBus.add("${roi.label} 채도${(vividRatio*100).toInt()}% 밝음${(brightRatio*100).toInt()}% 파랑${(blueRatio*100).toInt()}% 분홍${(pinkRatio*100).toInt()}% ${if (active) "활성" else "대기"}")
                     }
                 }
                 val prev = wasActive[roi.id] ?: false
@@ -173,15 +175,15 @@ class CaptureService : Service() {
         if (!Settings.canDrawOverlays(this) || overlayBtn != null) return
         val wm = getSystemService(WindowManager::class.java)
         fun bigBtn(label: String, color: Int, action: () -> Unit) = Button(this).apply {
-            text = label; textSize = 20f; setTypeface(typeface, android.graphics.Typeface.BOLD)
+            text = label; textSize = 13f; setTypeface(typeface, android.graphics.Typeface.BOLD)
             background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(0xE6000000.toInt()); cornerRadius = 28f; setStroke(5, Color.WHITE)
+                setColor(0xE6000000.toInt()); cornerRadius = 18f; setStroke(3, Color.WHITE)
             }
-            setTextColor(color); setPadding(20, 10, 20, 10)
+            setTextColor(color); setPadding(10, 4, 10, 4)
             setOnClickListener { action() }
         }
         val status = TextView(this).apply {
-            text = "● 감지 중"; textSize = 16f; setTextColor(0xFF69F0AE.toInt())
+            text = "● 감지 중"; textSize = 11f; setTextColor(0xFF69F0AE.toInt())
             setTypeface(typeface, android.graphics.Typeface.BOLD); gravity = Gravity.CENTER
             setShadowLayer(6f, 2f, 2f, Color.BLACK)
         }
@@ -197,16 +199,54 @@ class CaptureService : Service() {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(0x99000000.toInt()); cornerRadius = 32f; setStroke(4, Color.WHITE)
+                setColor(0x99000000.toInt()); cornerRadius = 20f; setStroke(3, Color.WHITE)
             }
-            setPadding(12, 8, 12, 12)
-            addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 56))
+            setPadding(8, 4, 8, 8)
+            addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 34))
             addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         }
         overlayBtn = box
         val landscape = screenW > screenH
-        val bw = if (landscape) 560 else 460; val bh = if (landscape) 190 else 180
-        wm.addView(box, overlayParams(24, if (landscape) 24 else 120, bw, bh))
+        val bw = if (landscape) 380 else 320; val bh = if (landscape) 118 else 110
+        val saved = RoiStore.overlayPos(this)
+        wm.addView(box, overlayParams(saved?.first ?: 24, saved?.second ?: if (landscape) 24 else 120, bw, bh))
+        attachLongDrag(box); attachLongDrag(status); attachLongDrag(pause); attachLongDrag(stop)
+    }
+
+    // 롱탭(400ms) 후 끌어서 오버레이 이동, 위치 저장. 짧은 탭은 버튼 클릭 그대로
+    private fun attachLongDrag(view: View) {
+        view.isClickable = true
+        var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var dragging = false
+        val handler = Handler(Looper.getMainLooper())
+        var longPress: Runnable? = null
+        view.setOnTouchListener { _, ev ->
+            val box = overlayBtn ?: return@setOnTouchListener false
+            val params = box.layoutParams as? WindowManager.LayoutParams ?: return@setOnTouchListener false
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.rawX; downY = ev.rawY; startX = params.x; startY = params.y; dragging = false
+                    longPress = Runnable { dragging = true; statusTv?.text = "⠿ 이동 중"; LogBus.add("오버레이 이동 시작") }
+                    handler.postDelayed(longPress!!, 400); false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (dragging) {
+                        params.x = (startX + (ev.rawX - downX).toInt()).coerceIn(0, max(0, screenW - params.width))
+                        params.y = (startY + (ev.rawY - downY).toInt()).coerceIn(0, max(0, screenH - params.height))
+                        try { getSystemService(WindowManager::class.java).updateViewLayout(box, params) } catch (e: Exception) {}
+                        true
+                    } else false
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    longPress?.let { handler.removeCallbacks(it) }
+                    if (dragging) {
+                        RoiStore.saveOverlayPos(this, params.x, params.y)
+                        statusTv?.text = if (paused) "⏸ 멈춤 중" else "● 감지 중"
+                        LogBus.add("오버레이 위치 저장"); dragging = false; true
+                    } else false
+                }
+                else -> false
+            }
+        }
     }
 
     private fun togglePause() {
@@ -224,9 +264,9 @@ class CaptureService : Service() {
         val wm = getSystemService(WindowManager::class.java)
         val landscape = screenW > screenH
         val params = btn.layoutParams as? WindowManager.LayoutParams ?: return
-        params.width = if (landscape) 560 else 460
-        params.height = if (landscape) 190 else 180
-        params.x = 24; params.y = if (landscape) 24 else 120
+        params.width = if (landscape) 380 else 320
+        params.height = if (landscape) 118 else 110
+        if (RoiStore.overlayPos(this) == null) { params.x = 24; params.y = if (landscape) 24 else 120 }
         try { wm.updateViewLayout(btn, params) } catch (e: Exception) {}
         if (adjusting) refreshMarkers()
     }
@@ -240,7 +280,7 @@ class CaptureService : Service() {
         val rois = RoiStore.load(this)
         for (roi in rois) {
             val tv = TextView(this).apply {
-                text = roi.label; setTextColor(Color.WHITE); textSize = 15f
+                text = roi.label; setTextColor(Color.WHITE); textSize = 11f
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
                 setShadowLayer(6f, 2f, 2f, Color.BLACK)
                 background = android.graphics.drawable.GradientDrawable().apply {
@@ -249,7 +289,7 @@ class CaptureService : Service() {
                 }
                 gravity = Gravity.CENTER
             }
-            val size = if (screenW > screenH) 190 else 170
+            val size = if (screenW > screenH) 140 else 130
             val params = overlayParams((roi.x * screenW).toInt() - size / 2, (roi.y * screenH).toInt() - size / 2, size, size)
             var downX = 0f; var downY = 0f; var startX = 0; var startY = 0
             tv.setOnTouchListener { _, ev ->

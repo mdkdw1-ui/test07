@@ -17,7 +17,7 @@ class MainActivity : Activity() {
         val root = ScrollView(this)
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 40, 40, 40) }
         root.addView(col)
-        col.addView(TextView(this).apply { text = "제2의나라 자동누르기 1.01"; textSize = 20f })
+        col.addView(TextView(this).apply { text = "제2의나라 자동누르기 1.04"; textSize = 20f })
         statusView = TextView(this); col.addView(statusView)
         col.addView(TextView(this).apply {
             text = "1) 접근성 켜기  2) 오버레이 허용  3) 시작 눌러 화면공유 허용 후 게임으로 가세요.\n" +
