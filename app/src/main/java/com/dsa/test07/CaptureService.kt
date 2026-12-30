@@ -136,12 +136,40 @@ class CaptureService : Service() {
                 val brightRatio = bright.toFloat() / total
                 val blueRatio = blue.toFloat() / total
                 val pinkRatio = pink.toFloat() / total
+                // 모자얼굴 게이지 바: 얼굴 왼쪽으로 뻗은 바가 끝까지 하늘색으로 찼는지 측정
+                var gaugeRatio = 0f
+                if (roi.head) {
+                    var gTotal = 0; var gBlue = 0
+                    val gy = ((roi.y + 0.035f) * h).toInt()
+                    var gx = ((roi.x - 0.135f) * w).toInt()
+                    val gxEnd = ((roi.x - 0.015f) * w).toInt()
+                    while (gx < gxEnd) {
+                        var dy = -2
+                        while (dy <= 2) {
+                            val yy2 = gy + dy
+                            if (gx in 0 until w && yy2 in 0 until h) {
+                                val i = yy2 * rowStride + gx * pixStride
+                                if (i + 2 < buf.capacity()) {
+                                    val red = buf.get(i).toInt() and 0xFF
+                                    val green = buf.get(i + 1).toInt() and 0xFF
+                                    val blueC = buf.get(i + 2).toInt() and 0xFF
+                                    gTotal++
+                                    if (blueC > 110 && green > 90 && blueC > red + 30) gBlue++
+                                }
+                            }
+                            dy += 2
+                        }
+                        gx += 3
+                    }
+                    if (gTotal > 0) gaugeRatio = gBlue.toFloat() / gTotal
+                }
                 // 무기칸: 테두리 색만으로는 누르지 않음. 활성화 글로우(밝기+채도 동시)가 강할 때만
-                val ratio = when { roi.head -> blueRatio; roi.weapon -> brightRatio; else -> vividRatio }
+                val ratio = when { roi.head -> gaugeRatio; roi.weapon -> brightRatio; else -> pinkRatio }
+                // 게이지/활성화가 가득 찬 상태일 때만 클릭. 배경 수치(분홍16%·밝음16%)에서는 클릭 안 함
                 val active = when {
-                    roi.head -> blueRatio >= 0.04f
+                    roi.head -> gaugeRatio >= 0.85f
                     roi.weapon -> brightRatio >= max(threshold * 2.2f, 0.40f) && vividRatio >= 0.50f
-                    else -> vividRatio >= threshold * 0.3f || pinkRatio >= 0.02f
+                    else -> pinkRatio >= 0.25f && vividRatio >= 0.35f
                 }
                 if (now - lastLog >= 2000) {
                     Handler(Looper.getMainLooper()).post {
@@ -149,10 +177,11 @@ class CaptureService : Service() {
                     }
                 }
                 wasActive[roi.id] = active
-                metrics[roi.id] = "${roi.label} ${when { roi.head -> "하늘" + (blueRatio*100).toInt(); roi.id == "purple_big" -> "분홍" + (pinkRatio*100).toInt(); else -> "밝음" + (brightRatio*100).toInt() }}%${if (active) "●" else ""}"
+                metrics[roi.id] = "${roi.label} ${when { roi.head -> "게이지" + (gaugeRatio*100).toInt(); roi.id == "purple_big" -> "분홍" + (pinkRatio*100).toInt(); else -> "밝음" + (brightRatio*100).toInt() }}%${if (active) "●" else ""}"
                 // 활성화가 유지되는 동안 쿨다운마다 다시 탭. 동시 탭 충돌 방지로 전체 간격 300ms
                 val last = lastTap[roi.id] ?: 0L
-                if (active && now - last >= cooldown && now - lastAnyTap >= 300 && !(roi.weapon && weaponTappedThisFrame)) {
+                val roiCooldown = if (roi.head) max(cooldown, 10000L) else max(cooldown, 4000L)
+                if (active && now - last >= roiCooldown && now - lastAnyTap >= 300 && !(roi.weapon && weaponTappedThisFrame)) {
                     lastAnyTap = now
                     if (roi.weapon) weaponTappedThisFrame = true
                     lastTap[roi.id] = now
