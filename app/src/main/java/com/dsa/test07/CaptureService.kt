@@ -101,7 +101,9 @@ class CaptureService : Service() {
             val w = image.width; val h = image.height
             val threshold = RoiStore.threshold(this)
             val cooldown = RoiStore.cooldownMs(this)
+            var weaponTappedThisFrame = false
             for (roi in RoiStore.load(this)) {
+                if (!roi.enabled) continue
                 val cx = (roi.x * w).toInt(); val cy = (roi.y * h).toInt()
                 val rad = max(6, min(w, h) / 40)
                 var total = 0; var vivid = 0; var blue = 0; var bright = 0
@@ -145,7 +147,8 @@ class CaptureService : Service() {
                 wasActive[roi.id] = active
                 // 색이 새로 들어온 순간(상승) 또는 쿨다운 지난 뒤 계속 켜져 있으면 탭
                 val last = lastTap[roi.id] ?: 0L
-                if (active && (!prev || now - last >= cooldown * 2) && now - last >= cooldown) {
+                if (active && (!prev || now - last >= cooldown * 2) && now - last >= cooldown && !(roi.weapon && weaponTappedThisFrame)) {
+                    if (roi.weapon) weaponTappedThisFrame = true
                     lastTap[roi.id] = now
                     val tx = roi.x * screenW; val ty = roi.y * screenH
                     Handler(Looper.getMainLooper()).post {

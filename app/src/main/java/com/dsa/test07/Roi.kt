@@ -2,7 +2,7 @@ package com.dsa.test07
 
 import android.content.Context
 
-data class Roi(val id: String, val label: String, var x: Float, var y: Float, val head: Boolean = false, val weapon: Boolean = false)
+data class Roi(val id: String, val label: String, var x: Float, var y: Float, val head: Boolean = false, val weapon: Boolean = false, val enabled: Boolean = true)
 
 object RoiStore {
     // 사진(가로 화면) 기준 상대좌표 프리셋
@@ -10,7 +10,7 @@ object RoiStore {
         Roi("purple_big", "왼쪽 보라", 0.630f, 0.540f),
         Roi("diamond_blue", "다이아 파랑", 0.720f, 0.540f, weapon = true),
         Roi("diamond_yellow", "다이아 노랑", 0.810f, 0.540f, weapon = true),
-        Roi("diamond_purple", "다이아 보라", 0.890f, 0.520f, weapon = true),
+        Roi("diamond_purple", "다이아 보라(끔)", 0.890f, 0.520f, weapon = true, enabled = false),
         Roi("head", "머리 게이지", 0.880f, 0.390f, head = true),
     )
 
