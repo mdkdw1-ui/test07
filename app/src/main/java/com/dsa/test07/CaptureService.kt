@@ -32,6 +32,7 @@ class CaptureService : Service() {
     private val lastTap = mutableMapOf<String, Long>()
     private val wasActive = mutableMapOf<String, Boolean>()
     private var lastFrame = 0L
+    private var lastLog = 0L
     private var overlayBtn: LinearLayout? = null
     private var pauseBtn: Button? = null
     private var statusTv: TextView? = null
@@ -103,7 +104,7 @@ class CaptureService : Service() {
             for (roi in RoiStore.load(this)) {
                 val cx = (roi.x * w).toInt(); val cy = (roi.y * h).toInt()
                 val rad = max(6, min(w, h) / 40)
-                var total = 0; var vivid = 0; var blue = 0
+                var total = 0; var vivid = 0; var blue = 0; var bright = 0
                 var yy = max(0, cy - rad)
                 while (yy < min(h, cy + rad)) {
                     var xx = max(0, cx - rad)
@@ -117,6 +118,7 @@ class CaptureService : Service() {
                             val mx = max(red, max(green, blueC)); val mn = min(red, min(green, blueC))
                             // 채도 높고 밝은 픽셀 = 파랑·노랑·보라·빨강·녹색 아이콘
                             if (mx > 110 && mx - mn > 70) vivid++
+                            if (mx > 200 && mx - mn > 100) bright++
                             if (blueC > 120 && blueC > red + 40 && blueC >= green) blue++
                         }
                         xx += 3
@@ -124,8 +126,21 @@ class CaptureService : Service() {
                     yy += 3
                 }
                 if (total == 0) continue
-                val ratio = if (roi.head) blue.toFloat() / total else vivid.toFloat() / total
-                val active = ratio >= threshold
+                val vividRatio = vivid.toFloat() / total
+                val brightRatio = bright.toFloat() / total
+                val blueRatio = blue.toFloat() / total
+                // 무기칸: 테두리 색만으로는 누르지 않음. 활성화 글로우(밝기+채도 동시)가 강할 때만
+                val ratio = when { roi.head -> blueRatio; roi.weapon -> brightRatio; else -> vividRatio }
+                val active = when {
+                    roi.head -> blueRatio >= threshold
+                    roi.weapon -> brightRatio >= max(threshold * 2.2f, 0.40f) && vividRatio >= 0.50f
+                    else -> vividRatio >= threshold
+                }
+                if (now - lastLog >= 2000) {
+                    Handler(Looper.getMainLooper()).post {
+                        LogBus.add("${roi.label} 채도${(vividRatio*100).toInt()}% 밝음${(brightRatio*100).toInt()}% 파랑${(blueRatio*100).toInt()}% ${if (active) "활성" else "대기"}")
+                    }
+                }
                 val prev = wasActive[roi.id] ?: false
                 wasActive[roi.id] = active
                 // 색이 새로 들어온 순간(상승) 또는 쿨다운 지난 뒤 계속 켜져 있으면 탭
@@ -140,6 +155,7 @@ class CaptureService : Service() {
                     }
                 }
             }
+            if (now - lastLog >= 2000) lastLog = now
         } finally { image.close() }
     }
 
