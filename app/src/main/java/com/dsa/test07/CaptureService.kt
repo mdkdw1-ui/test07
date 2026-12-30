@@ -207,7 +207,7 @@ class CaptureService : Service() {
         val tapTest = bigBtn("탭테스트", 0xFF80D8FF.toInt()) {
             val svc = TapAccessibilityService.instance
             if (svc == null) LogBus.add("탭 테스트 실패: 접근성 꺼짐")
-            else { svc.tap(screenW * 0.74f, screenH * 0.48f); LogBus.add("탭 테스트: 분홍보라 위치") }
+            else { svc.tap(screenW * 0.74f, screenH * 0.53f); LogBus.add("탭 테스트: 분홍보라 위치") }
         }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -306,26 +306,25 @@ class CaptureService : Service() {
                 setShadowLayer(6f, 2f, 2f, Color.BLACK)
                 background = android.graphics.drawable.GradientDrawable().apply {
                     shape = android.graphics.drawable.GradientDrawable.OVAL
-                    setColor(if (adjusting) 0xCCFF1744.toInt() else 0x55FF1744); setStroke(4, Color.WHITE)
+                    setColor(0x88FF1744.toInt()); setStroke(4, Color.WHITE)
                 }
                 gravity = Gravity.CENTER
             }
-            val size = if (adjusting) 120 else 84
+            val size = 100
             val params = overlayParams((roi.x * screenW).toInt() - size / 2, (roi.y * screenH).toInt() - size / 2, size, size)
-            if (!adjusting) params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             var downX = 0f; var downY = 0f; var startX = 0; var startY = 0
             tv.setOnTouchListener { _, ev ->
                 when (ev.action) {
                     MotionEvent.ACTION_DOWN -> { downX = ev.rawX; downY = ev.rawY; startX = params.x; startY = params.y; true }
                     MotionEvent.ACTION_MOVE -> {
-                        params.x = startX + (ev.rawX - downX).toInt()
-                        params.y = startY + (ev.rawY - downY).toInt()
+                        params.x = (startX + (ev.rawX - downX).toInt()).coerceIn(-size/2, screenW - size/2)
+                        params.y = (startY + (ev.rawY - downY).toInt()).coerceIn(-size/2, screenH - size/2)
                         wm.updateViewLayout(tv, params); true
                     }
                     MotionEvent.ACTION_UP -> {
                         roi.x = ((params.x + size / 2).toFloat() / screenW).coerceIn(0f, 1f)
                         roi.y = ((params.y + size / 2).toFloat() / screenH).coerceIn(0f, 1f)
-                        RoiStore.save(this, rois); LogBus.add("${roi.label} 위치 저장"); true
+                        RoiStore.save(this, rois); LogBus.add("${roi.label} 위치 저장 x${"%.3f".format(roi.x)} y${"%.3f".format(roi.y)}"); true
                     }
                     else -> false
                 }
