@@ -82,6 +82,14 @@ class CaptureService : Service() {
         try {
             val now = System.currentTimeMillis()
             if (!running || adjusting || now - lastFrame < 400) return
+            // 가로/세로 전환 시 탭 좌표 기준 갱신
+            try {
+                val b = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
+                if (b.width() != screenW || b.height() != screenH) {
+                    screenW = b.width(); screenH = b.height()
+                    Handler(Looper.getMainLooper()).post { repositionOverlay() }
+                }
+            } catch (e: Exception) {}
             lastFrame = now
             val plane = image.planes[0]
             val buf = plane.buffer; val rowStride = plane.rowStride; val pixStride = plane.pixelStride
@@ -142,11 +150,33 @@ class CaptureService : Service() {
         if (!Settings.canDrawOverlays(this) || overlayBtn != null) return
         val wm = getSystemService(WindowManager::class.java)
         val btn = Button(this).apply {
-            text = "중지"; setBackgroundColor(0xCC222222.toInt()); setTextColor(Color.WHITE)
+            text = "■ 중지"; textSize = 18f; setTypeface(typeface, android.graphics.Typeface.BOLD)
+            // 가로 게임 화면에서도 잘 보이게: 진한 배경 + 노란 글자 + 흰 테두리
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xE6000000.toInt()); cornerRadius = 28f
+                setStroke(5, Color.WHITE)
+            }
+            setTextColor(0xFFFFEB3B.toInt())
+            setPadding(24, 12, 24, 12)
             setOnClickListener { stopAll(); stopSelf() }
         }
         overlayBtn = btn
-        wm.addView(btn, overlayParams(16, 120, 180, 110))
+        val landscape = screenW > screenH
+        val bw = if (landscape) 260 else 220; val bh = if (landscape) 130 else 120
+        // 가로에서는 왼쪽 위 안전 영역(게임 UI와 덜 겹침)
+        wm.addView(btn, overlayParams(24, if (landscape) 24 else 120, bw, bh))
+    }
+
+    private fun repositionOverlay() {
+        val btn = overlayBtn ?: return
+        val wm = getSystemService(WindowManager::class.java)
+        val landscape = screenW > screenH
+        val params = btn.layoutParams as? WindowManager.LayoutParams ?: return
+        params.width = if (landscape) 260 else 220
+        params.height = if (landscape) 130 else 120
+        params.x = 24; params.y = if (landscape) 24 else 120
+        try { wm.updateViewLayout(btn, params) } catch (e: Exception) {}
+        if (adjusting) refreshMarkers()
     }
 
     private fun refreshMarkers() {
@@ -158,10 +188,16 @@ class CaptureService : Service() {
         val rois = RoiStore.load(this)
         for (roi in rois) {
             val tv = TextView(this).apply {
-                text = roi.label; setTextColor(Color.WHITE); textSize = 11f
-                setBackgroundColor(0xAAFF3355.toInt()); gravity = Gravity.CENTER
+                text = roi.label; setTextColor(Color.WHITE); textSize = 15f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setShadowLayer(6f, 2f, 2f, Color.BLACK)
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(0xCCFF1744.toInt()); setStroke(6, Color.WHITE)
+                }
+                gravity = Gravity.CENTER
             }
-            val size = 150
+            val size = if (screenW > screenH) 190 else 170
             val params = overlayParams((roi.x * screenW).toInt() - size / 2, (roi.y * screenH).toInt() - size / 2, size, size)
             var downX = 0f; var downY = 0f; var startX = 0; var startY = 0
             tv.setOnTouchListener { _, ev ->

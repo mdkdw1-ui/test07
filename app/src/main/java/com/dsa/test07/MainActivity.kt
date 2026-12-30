@@ -17,11 +17,15 @@ class MainActivity : Activity() {
         val root = ScrollView(this)
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 40, 40, 40) }
         root.addView(col)
-        col.addView(TextView(this).apply { text = "제2의나라 자동누르기 1.00"; textSize = 20f })
+        col.addView(TextView(this).apply { text = "제2의나라 자동누르기 1.01"; textSize = 20f })
         statusView = TextView(this); col.addView(statusView)
         col.addView(TextView(this).apply {
             text = "1) 접근성 켜기  2) 오버레이 허용  3) 시작 눌러 화면공유 허용 후 게임으로 가세요.\n" +
                 "다이아몬드(파랑·노랑·보라·빨강·녹색), 왼쪽 보라, 머리 게이지가 파랗게 차면 자동으로 누릅니다."
+        })
+        col.addView(Button(this).apply {
+            text = "업데이트 확인"
+            setOnClickListener { Updater.check(this@MainActivity, manual = true) }
         })
         col.addView(Button(this).apply {
             text = "접근성 설정 열기"
@@ -80,6 +84,7 @@ class MainActivity : Activity() {
         setContentView(root)
         LogBus.listener = { runOnUiThread { logView.text = LogBus.lines.joinToString("\n"); refreshStatus() } }
         logView.text = LogBus.lines.joinToString("\n")
+        Updater.check(this, manual = false)
     }
 
     override fun onResume() { super.onResume(); refreshStatus() }
