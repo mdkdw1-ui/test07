@@ -14,6 +14,7 @@ import android.os.*
 import android.provider.Settings
 import android.view.*
 import android.widget.Button
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import kotlin.math.max
@@ -26,11 +27,14 @@ class CaptureService : Service() {
     private var handler: Handler? = null
     private var thread: HandlerThread? = null
     @Volatile var running = false
+    @Volatile var paused = false
     private var screenW = 0; private var screenH = 0
     private val lastTap = mutableMapOf<String, Long>()
     private val wasActive = mutableMapOf<String, Boolean>()
     private var lastFrame = 0L
-    private var overlayBtn: Button? = null
+    private var overlayBtn: LinearLayout? = null
+    private var pauseBtn: Button? = null
+    private var statusTv: TextView? = null
     private val markers = mutableListOf<View>()
     var adjusting = false
 
@@ -81,7 +85,7 @@ class CaptureService : Service() {
         val image = try { r.acquireLatestImage() } catch (e: Exception) { null } ?: return
         try {
             val now = System.currentTimeMillis()
-            if (!running || adjusting || now - lastFrame < 400) return
+            if (!running || paused || adjusting || now - lastFrame < 400) return
             // 가로/세로 전환 시 탭 좌표 기준 갱신
             try {
                 val b = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
@@ -149,22 +153,51 @@ class CaptureService : Service() {
     private fun showOverlayButton() {
         if (!Settings.canDrawOverlays(this) || overlayBtn != null) return
         val wm = getSystemService(WindowManager::class.java)
-        val btn = Button(this).apply {
-            text = "■ 중지"; textSize = 18f; setTypeface(typeface, android.graphics.Typeface.BOLD)
-            // 가로 게임 화면에서도 잘 보이게: 진한 배경 + 노란 글자 + 흰 테두리
+        fun bigBtn(label: String, color: Int, action: () -> Unit) = Button(this).apply {
+            text = label; textSize = 20f; setTypeface(typeface, android.graphics.Typeface.BOLD)
             background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(0xE6000000.toInt()); cornerRadius = 28f
-                setStroke(5, Color.WHITE)
+                setColor(0xE6000000.toInt()); cornerRadius = 28f; setStroke(5, Color.WHITE)
             }
-            setTextColor(0xFFFFEB3B.toInt())
-            setPadding(24, 12, 24, 12)
-            setOnClickListener { stopAll(); stopSelf() }
+            setTextColor(color); setPadding(20, 10, 20, 10)
+            setOnClickListener { action() }
         }
-        overlayBtn = btn
+        val status = TextView(this).apply {
+            text = "● 감지 중"; textSize = 16f; setTextColor(0xFF69F0AE.toInt())
+            setTypeface(typeface, android.graphics.Typeface.BOLD); gravity = Gravity.CENTER
+            setShadowLayer(6f, 2f, 2f, Color.BLACK)
+        }
+        statusTv = status
+        val pause = bigBtn("⏸ 멈춤", 0xFFFFEB3B.toInt()) { togglePause() }
+        pauseBtn = pause
+        val stop = bigBtn("■ 중단", 0xFFFF8A80.toInt()) { stopAll(); stopSelf() }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(pause, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+            addView(stop, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0x99000000.toInt()); cornerRadius = 32f; setStroke(4, Color.WHITE)
+            }
+            setPadding(12, 8, 12, 12)
+            addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 56))
+            addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        }
+        overlayBtn = box
         val landscape = screenW > screenH
-        val bw = if (landscape) 260 else 220; val bh = if (landscape) 130 else 120
-        // 가로에서는 왼쪽 위 안전 영역(게임 UI와 덜 겹침)
-        wm.addView(btn, overlayParams(24, if (landscape) 24 else 120, bw, bh))
+        val bw = if (landscape) 560 else 460; val bh = if (landscape) 190 else 180
+        wm.addView(box, overlayParams(24, if (landscape) 24 else 120, bw, bh))
+    }
+
+    private fun togglePause() {
+        paused = !paused
+        if (!paused) { wasActive.clear(); lastTap.clear() }
+        pauseBtn?.text = if (paused) "▶ 재개" else "⏸ 멈춤"
+        pauseBtn?.setTextColor(if (paused) 0xFF69F0AE.toInt() else 0xFFFFEB3B.toInt())
+        statusTv?.text = if (paused) "⏸ 멈춤 중 (감지·탭 안 함)" else "● 감지 중"
+        statusTv?.setTextColor(if (paused) 0xFFFFEB3B.toInt() else 0xFF69F0AE.toInt())
+        LogBus.add(if (paused) "일시멈춤" else "재개")
     }
 
     private fun repositionOverlay() {
@@ -172,8 +205,8 @@ class CaptureService : Service() {
         val wm = getSystemService(WindowManager::class.java)
         val landscape = screenW > screenH
         val params = btn.layoutParams as? WindowManager.LayoutParams ?: return
-        params.width = if (landscape) 260 else 220
-        params.height = if (landscape) 130 else 120
+        params.width = if (landscape) 560 else 460
+        params.height = if (landscape) 190 else 180
         params.x = 24; params.y = if (landscape) 24 else 120
         try { wm.updateViewLayout(btn, params) } catch (e: Exception) {}
         if (adjusting) refreshMarkers()
@@ -221,7 +254,7 @@ class CaptureService : Service() {
     }
 
     private fun stopAll() {
-        running = false
+        running = false; paused = false
         val wm = getSystemService(WindowManager::class.java)
         overlayBtn?.let { try { wm.removeView(it) } catch (e: Exception) {} }; overlayBtn = null
         markers.forEach { try { wm.removeView(it) } catch (e: Exception) {} }; markers.clear()
