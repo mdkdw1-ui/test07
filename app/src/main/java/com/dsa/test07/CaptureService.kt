@@ -340,7 +340,9 @@ class CaptureService : Service() {
                 gravity = Gravity.CENTER
             }
             val size = 100
-            val params = overlayParams((roi.x * screenW).toInt() - size / 2, (roi.y * screenH).toInt() - size / 2, size, size)
+            // 표시 마커가 실제 탭 위치보다 오른쪽에 보여 표시만 화면 너비 4% 왼쪽으로 보정 (탭 좌표 유지)
+            val markerOffsetX = (screenW * 0.04f).toInt()
+            val params = overlayParams((roi.x * screenW).toInt() - size / 2 - markerOffsetX, (roi.y * screenH).toInt() - size / 2, size, size)
             var downX = 0f; var downY = 0f; var startX = 0; var startY = 0
             tv.setOnTouchListener { _, ev ->
                 when (ev.action) {
@@ -351,7 +353,7 @@ class CaptureService : Service() {
                         wm.updateViewLayout(tv, params); true
                     }
                     MotionEvent.ACTION_UP -> {
-                        roi.x = ((params.x + size / 2).toFloat() / screenW).coerceIn(0f, 1f)
+                        roi.x = ((params.x + size / 2 + markerOffsetX).toFloat() / screenW).coerceIn(0f, 1f)
                         roi.y = ((params.y + size / 2).toFloat() / screenH).coerceIn(0f, 1f)
                         RoiStore.save(this, rois); LogBus.add("${roi.label} 위치 저장 x${"%.3f".format(roi.x)} y${"%.3f".format(roi.y)}"); true
                     }
