@@ -159,10 +159,9 @@ class CaptureService : Service() {
             for (roi in rois) {
                 if (!roi.enabled) { confirmCount[roi.id] = 0; armed[roi.id] = true; continue }
                 val ratio: Float; val isActive: Boolean; val isReset: Boolean
-                var headBlueRatio = 0f; var headFullForRetry = false
+                var headBlueRatio = 0f; var lR = 0f; var rR = 0f
 
                 if (roi.head) {
-                    // 게이지 바 정중앙 코어(halfH=0.0025): 배경 줄 제외로 100% 완충 정확 판별
                     var gt = 0; var gf = 0; var glt = 0; var glf = 0; var grt = 0; var grf = 0
                     val x0 = max(0, ((roi.x + RoiStore.GAUGE_DX_START) * w).toInt())
                     val x1 = min(w - 1, ((roi.x + RoiStore.GAUGE_DX_END) * w).toInt())
@@ -188,7 +187,6 @@ class CaptureService : Service() {
                         }
                         gx += 2
                     }
-                    // 모자 아이콘 자체 파란색 여부 동시 확인
                     val cx = (roi.x * w).toInt(); val cy = (roi.y * h).toInt()
                     val rad = max(12, (min(w, h) * 0.045f).toInt()); val rad2 = rad * rad
                     var ht = 0; var hb = 0
@@ -213,14 +211,14 @@ class CaptureService : Service() {
                     }
                     if (gt == 0 || ht == 0) continue
                     ratio = gf.toFloat() / gt
-                    val lR = if (glt > 0) glf.toFloat() / glt else 0f
-                    val rR = if (grt > 0) grf.toFloat() / grt else 0f
+                    lR = if (glt > 0) glf.toFloat() / glt else 0f
+                    rR = if (grt > 0) grf.toFloat() / grt else 0f
                     headBlueRatio = hb.toFloat() / ht
-                    isActive = ratio >= 0.94f && lR >= 0.92f && rR >= 0.92f && headBlueRatio >= 0.35f
-                    isReset = ratio <= 0.45f || headBlueRatio <= 0.25f
-                    headFullForRetry = ratio >= 0.96f && lR >= 0.95f && rR >= 0.95f && headBlueRatio >= 0.45f
+                    // 100% 완충 + 모자 파란색일 때만 활성 / 게이지가 확실히 빠진 뒤에만 재장전
+                    isActive = ratio >= 0.96f && lR >= 0.95f && rR >= 0.95f && headBlueRatio >= 0.40f
+                    isReset = ratio <= 0.20f || (ratio <= 0.40f && headBlueRatio <= 0.25f)
                 } else if (!roi.weapon) {
-                    // 분홍보라: 위쪽 동그란 준비 원(오브)만 정밀 감지 (없음 2% vs 뜸 75%)
+                    // 분홍보라: 위쪽 halo 원 감지 (없음 2% vs 뜸 64~79%)
                     val x0 = max(0, ((roi.x - ORB_HALF_W) * w).toInt())
                     val x1 = min(w - 1, ((roi.x + ORB_HALF_W) * w).toInt())
                     val y0 = max(0, ((roi.y + ORB_DY_TOP) * h).toInt())
@@ -244,10 +242,9 @@ class CaptureService : Service() {
                     }
                     if (ot == 0) continue
                     ratio = op.toFloat() / ot
-                    isActive = ratio >= 0.40f
-                    isReset = ratio <= 0.15f
+                    isActive = ratio >= 0.35f
+                    isReset = ratio <= 0.20f
                 } else {
-                    // 무기 3종: 노란 풀밭 채도 오탐 방지(순수 밝기 r+g+b>=600)
                     val cx = (roi.x * w).toInt(); val cy = (roi.y * h).toInt()
                     val outerR = max(13, (min(w, h) * 0.040f).toInt())
                     val innerR = (outerR * 0.50f).toInt()
@@ -288,11 +285,16 @@ class CaptureService : Service() {
 
                 val last = lastTap[roi.id] ?: 0L
                 val cd = if (roi.head) max(cooldown, 4000L) else cooldown
-                val headRetry = roi.head && headFullForRetry && now - last >= 15000L
+                val needFrames = if (roi.head) 3 else 2
+                // 모자는 98%↑ 완전 정체 30초 후에만 재확인 / 분홍은 halo 45%↑ 유지 시 3.5초마다 재시도
+                val headRetry = roi.head && ratio >= 0.98f && lR >= 0.98f && rR >= 0.98f && headBlueRatio >= 0.45f && now - last >= 30000L
+                val purpleRetry = (!roi.head && !roi.weapon) && ratio >= 0.45f && now - last >= 3500L
                 val blocked = roi.weapon && pendingReturnRunnable != null
-                if ((isArmed || headRetry) && (confirmCount[roi.id] ?: 0) >= 2 && now - last >= cd &&
-                    now - lastAnyTap >= 400L && !(roi.weapon && weaponTapped) && !blocked
+
+                if ((isArmed || headRetry || purpleRetry) && (confirmCount[roi.id] ?: 0) >= needFrames &&
+                    now - last >= cd && now - lastAnyTap >= 400L && !(roi.weapon && weaponTapped) && !blocked
                 ) {
+                    val tag = if (purpleRetry && !isArmed) "(재시도)" else if (headRetry && !isArmed) "(재확인)" else ""
                     armed[roi.id] = false; confirmCount[roi.id] = 0; lastTap[roi.id] = now; lastAnyTap = now
                     if (roi.weapon) weaponTapped = true
                     val tx = roi.x * screenW; val ty = roi.y * screenH; val ret = roi.returnToLeft
@@ -300,7 +302,7 @@ class CaptureService : Service() {
                         val svc = TapAccessibilityService.instance
                         if (svc == null) LogBus.add("${roi.label} 감지(접근성 꺼짐)")
                         else {
-                            svc.tap(tx, ty); LogBus.add("${roi.label} 눌림 ($pct%)")
+                            svc.tap(tx, ty); LogBus.add("${roi.label} 눌림$tag ($pct%)")
                             if (ret) scheduleReturnToLeft(rois)
                         }
                     }
@@ -614,9 +616,9 @@ class CaptureService : Service() {
         const val ACTION_ADJUST = "adjust"
         const val ACTION_RELOAD_OVERLAY = "reload_overlay"
         private const val GAUGE_CORE_HALF_H = 0.0025f
-        private const val ORB_HALF_W = 0.012f
-        private const val ORB_DY_TOP = -0.072f
-        private const val ORB_DY_BOT = -0.046f
+        private const val ORB_HALF_W = 0.015f
+        private const val ORB_DY_TOP = -0.074f
+        private const val ORB_DY_BOT = -0.044f
         @Volatile var instance: CaptureService? = null
     }
 }
