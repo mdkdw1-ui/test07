@@ -4,7 +4,7 @@ val hasKeystore = ksFile.exists()
 android {
     namespace = "com.dsa.test07"
     compileSdk = 35
-    defaultConfig { applicationId = "com.dsa.test07"; minSdk = 26; targetSdk = 35; versionCode = 113; versionName = "1.13" }
+    defaultConfig { applicationId = "com.dsa.test07"; minSdk = 26; targetSdk = 35; versionCode = 114; versionName = "1.14" }
     signingConfigs { if (hasKeystore) create("release") { storeFile = ksFile; storePassword = System.getenv("KEYSTORE_PASSWORD") ?: ""; storeType = "PKCS12"; keyAlias = System.getenv("KEY_ALIAS") ?: ""; keyPassword = System.getenv("KEY_PASSWORD") ?: "" } }
     buildTypes { debug { if (hasKeystore) signingConfig = signingConfigs.getByName("release") }; release { if (hasKeystore) signingConfig = signingConfigs.getByName("release") } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
