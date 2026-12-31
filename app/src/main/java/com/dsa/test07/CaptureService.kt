@@ -160,7 +160,7 @@ class CaptureService : Service() {
                 val ratio: Float; val isActive: Boolean; val isReset: Boolean
 
                 if (roi.head) {
-                    var gt = 0; var gf = 0
+                    var gt = 0; var gf = 0; var lt = 0; var lf = 0; var rt = 0; var rf = 0
                     val x0 = max(0, ((roi.x + RoiStore.GAUGE_DX_START) * w).toInt())
                     val x1 = min(w - 1, ((roi.x + RoiStore.GAUGE_DX_END) * w).toInt())
                     val y0 = max(0, ((roi.y + RoiStore.GAUGE_DY - RoiStore.GAUGE_HALF_H) * h).toInt())
@@ -175,21 +175,49 @@ class CaptureService : Service() {
                                 val gr = buf.get(i + 1).toInt() and 0xFF
                                 val bl = buf.get(i + 2).toInt() and 0xFF
                                 gt++
-                                if ((bl > 115 && gr > 95 && bl > rd + 25) || (rd > 175 && gr > 215 && bl > 215)) gf++
+                                val filled = (bl > 115 && gr > 95 && bl > rd + 25) || (rd > 175 && gr > 215 && bl > 215)
+                                if (filled) gf++
+                                val frac = if (x1 > x0) (gx - x0).toFloat() / (x1 - x0) else 0f
+                                if (frac <= 0.18f) { lt++; if (filled) lf++ }
+                                if (frac >= 0.82f) { rt++; if (filled) rf++ }
                             }
                             gy++
                         }
                         gx += 2
                     }
                     if (gt == 0) continue
-                    ratio = gf.toFloat() / gt
-                    isActive = ratio >= 0.85f; isReset = ratio <= 0.55f
+                    // 파란 머리 아이콘 중심부 파랑 비율
+                    var ht = 0; var hf = 0
+                    val hcx = (roi.x * w).toInt(); val hcy = (roi.y * h).toInt()
+                    val hr = max(10, (min(w, h) * 0.030f).toInt())
+                    var hy = max(0, hcy - hr)
+                    while (hy <= min(h - 1, hcy + hr)) {
+                        var hx = max(0, hcx - hr)
+                        while (hx <= min(w - 1, hcx + hr)) {
+                            val i = hy * rowStride + hx * pixStride
+                            if (i >= 0 && i + 2 < cap) {
+                                val rd = buf.get(i).toInt() and 0xFF
+                                val gr = buf.get(i + 1).toInt() and 0xFF
+                                val bl = buf.get(i + 2).toInt() and 0xFF
+                                ht++
+                                if (bl > 110 && bl > rd + 30 && gr > 80) hf++
+                            }
+                            hx += 2
+                        }
+                        hy += 2
+                    }
+                    val leftRatio = if (lt > 0) lf.toFloat() / lt else 0f
+                    val rightRatio = if (rt > 0) rf.toFloat() / rt else 0f
+                    val headRatio = if (ht > 0) hf.toFloat() / ht else 0f
+                    ratio = min(gf.toFloat() / gt, min(leftRatio, rightRatio))
+                    isActive = ratio >= 0.85f && leftRatio >= 0.80f && rightRatio >= 0.80f && headRatio >= 0.12f
+                    isReset = ratio <= 0.55f
                 } else {
                     val cx = (roi.x * w).toInt(); val cy = (roi.y * h).toInt()
                     val base = min(w, h)
                     val outerR = if (roi.id == "purple_big") max(16, (base * 0.048f).toInt()) else max(13, (base * 0.040f).toInt())
                     val innerR = (outerR * 0.50f).toInt()
-                    var tot = 0; var pnk = 0; var hi = 0; var satHi = 0
+                    var tot = 0; var pnk = 0; var hi = 0
                     var yy = max(0, cy - outerR); val yyEnd = min(h - 1, cy + outerR)
                     while (yy <= yyEnd) {
                         val dy = abs(yy - cy)
@@ -205,7 +233,6 @@ class CaptureService : Service() {
                                     val mx = max(rd, max(gr, bl)); val mn = min(rd, min(gr, bl))
                                     if (rd > 140 && bl > 100 && rd > gr + 25 && bl > gr + 10) pnk++
                                     if (rd + gr + bl >= 600) hi++
-                                    if (mx > 190 && mx - mn > 60) satHi++
                                 }
                             }
                             xx += 2
@@ -214,7 +241,7 @@ class CaptureService : Service() {
                     }
                     if (tot == 0) continue
                     if (roi.weapon) {
-                        ratio = max(hi.toFloat() / tot, satHi.toFloat() / tot * 0.85f)
+                        ratio = hi.toFloat() / tot
                         isActive = ratio >= max(0.32f, threshold + 0.08f)
                         isReset = ratio <= max(0.20f, threshold - 0.05f)
                     } else {
