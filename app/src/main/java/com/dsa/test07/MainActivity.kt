@@ -14,90 +14,87 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val ver = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "dev" } catch (_: Exception) { "dev" }
         val root = ScrollView(this)
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 40, 40, 40) }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(36, 36, 36, 36) }
         root.addView(col)
-        col.addView(TextView(this).apply { text = "제2의나라 자동누르기 1.06"; textSize = 20f })
-        statusView = TextView(this); col.addView(statusView)
+
+        col.addView(TextView(this).apply { text = "제2의나라 자동누르기 $ver"; textSize = 20f })
+        statusView = TextView(this).also { col.addView(it) }
         col.addView(TextView(this).apply {
-            text = "1) 접근성 켜기  2) 오버레이 허용  3) 시작 눌러 화면공유 허용 후 게임으로 가세요.\n" +
-                "다이아몬드(파랑·노랑·보라·빨강·녹색), 왼쪽 보라, 머리 게이지가 파랗게 차면 자동으로 누릅니다."
+            text = "1) 접근성 2) 오버레이 3) 시작(화면공유)\n※ 감지 중 마커 자동 숨김. [◎]로 위치 조정 후 [완료]\n※ 중간·우측 무기 클릭 후 지정 시간 뒤 무기왼쪽 자동 복귀"
         })
-        col.addView(Button(this).apply {
-            text = "업데이트 확인"
-            setOnClickListener { Updater.check(this@MainActivity, manual = true) }
-        })
-        col.addView(Button(this).apply {
-            text = "접근성 설정 열기"
-            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-        })
-        col.addView(Button(this).apply {
-            text = "오버레이 허용 열기"
-            setOnClickListener {
-                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-            }
-        })
-        col.addView(Button(this).apply {
-            text = "시작 (화면공유)"
-            setOnClickListener {
-                val mpm = getSystemService(MediaProjectionManager::class.java)
-                @Suppress("DEPRECATION") startActivityForResult(mpm.createScreenCaptureIntent(), 100)
-            }
-        })
-        col.addView(Button(this).apply {
-            text = "중지"
-            setOnClickListener {
-                startService(Intent(this@MainActivity, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
-                refreshStatus()
-            }
-        })
-        col.addView(Button(this).apply {
-            text = "탭 테스트 (화면 가운데 누르기)"
-            setOnClickListener {
-                val svc = TapAccessibilityService.instance
-                if (svc == null) Toast.makeText(this@MainActivity, "접근성이 꺼져 있습니다", Toast.LENGTH_SHORT).show()
-                else {
-                    val b = windowManager.currentWindowMetrics.bounds
-                    svc.tap(b.width() / 2f, b.height() / 2f)
-                    Toast.makeText(this@MainActivity, "가운데 탭 실행", Toast.LENGTH_SHORT).show()
-                    LogBus.add("탭 테스트 실행")
-                }
-            }
-        })
-        col.addView(Button(this).apply {
-            text = "위치 조정 켜기/끄기 (표시 드래그)"
-            setOnClickListener {
-                if (CaptureService.instance == null) Toast.makeText(this@MainActivity, "먼저 시작하세요", Toast.LENGTH_SHORT).show()
-                else startService(Intent(this@MainActivity, CaptureService::class.java).setAction(CaptureService.ACTION_ADJUST))
-            }
-        })
-        col.addView(TextView(this).apply { text = "감지 민감도 (왼쪽=예민, 오른쪽=둔감)" })
-        col.addView(SeekBar(this).apply {
-            max = 40; progress = ((RoiStore.threshold(this@MainActivity) - 0.05f) * 100).toInt().coerceIn(0, 40)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
-                    RoiStore.setThreshold(this@MainActivity, 0.05f + p / 100f)
-                }
-                override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) {}
+
+        fun addBtn(label: String, onClick: () -> Unit) {
+            col.addView(Button(this).apply { text = label; setOnClickListener { onClick() } })
+        }
+        addBtn("업데이트 확인") { Updater.check(this, true) }
+        addBtn("접근성 설정 열기") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        addBtn("오버레이 허용 열기") { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) }
+        addBtn("시작 (화면공유)") {
+            @Suppress("DEPRECATION") startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 100)
+        }
+        addBtn("중지") {
+            startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
+            refreshStatus()
+        }
+        addBtn("위치 조정 켜기/끄기") {
+            if (CaptureService.instance == null) Toast.makeText(this, "먼저 시작하세요", Toast.LENGTH_SHORT).show()
+            else startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_ADJUST))
+        }
+        addBtn("좌표 기본값 초기화") {
+            RoiStore.resetPositions(this); reloadOverlay()
+            Toast.makeText(this, "기본 좌표로 초기화됨", Toast.LENGTH_SHORT).show()
+        }
+
+        col.addView(TextView(this).apply { text = "\n감지 항목 설정" })
+        RoiStore.load(this).forEach { roi ->
+            col.addView(CheckBox(this).apply {
+                text = "${roi.label} (${"%.3f".format(roi.x)}, ${"%.3f".format(roi.y)})"
+                isChecked = roi.enabled
+                setOnCheckedChangeListener { _, c -> RoiStore.setEnabled(this@MainActivity, roi.id, c) }
             })
-        })
-        col.addView(TextView(this).apply { text = "쿨다운 (0.5초~3초)" })
-        col.addView(SeekBar(this).apply {
-            max = 25; progress = ((RoiStore.cooldownMs(this@MainActivity) - 500) / 100).toInt().coerceIn(0, 25)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
-                    RoiStore.setCooldownMs(this@MainActivity, 500L + p * 100L)
-                }
-                override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) {}
+        }
+
+        fun addSlider(title: String, max: Int, init: Int, fmt: (Int) -> String, onSet: (Int) -> Unit) {
+            val tv = TextView(this).apply { text = "\n$title: ${fmt(init)}" }
+            col.addView(tv)
+            col.addView(SeekBar(this).apply {
+                this.max = max; progress = init.coerceIn(0, max)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) { tv.text = "\n$title: ${fmt(p)}"; onSet(p) }
+                    override fun onStartTrackingTouch(s: SeekBar?) {}
+                    override fun onStopTrackingTouch(s: SeekBar?) {}
+                })
             })
-        })
-        logView = TextView(this); col.addView(logView)
+        }
+        addSlider("감지 임계치 (낮을수록 예민)", 40, ((RoiStore.threshold(this) - 0.20f) * 100).toInt(), { "${20 + it}%" }) {
+            RoiStore.setThreshold(this, 0.20f + it / 100f)
+        }
+        addSlider("개별 쿨다운", 45, ((RoiStore.cooldownMs(this) - 500L) / 100L).toInt(), { "${"%.1f".format((500 + it * 100) / 1000f)}초" }) {
+            RoiStore.setCooldownMs(this, 500L + it * 100L)
+        }
+        addSlider("중간·우측 후 왼쪽 복귀 대기", 25, ((RoiStore.weaponReturnDelayMs(this) - 500L) / 100L).toInt(), { "${"%.1f".format((500 + it * 100) / 1000f)}초" }) {
+            RoiStore.setWeaponReturnDelayMs(this, 500L + it * 100L)
+        }
+        addSlider("오버레이 투명도", 80, ((RoiStore.overlayAlpha(this) - 0.20f) * 100).toInt(), { "${20 + it}%" }) {
+            RoiStore.setOverlayAlpha(this, 0.20f + it / 100f); reloadOverlay()
+        }
+        addSlider("오버레이 크기", 65, ((RoiStore.overlayScale(this) - 0.65f) * 100).toInt(), { "${65 + it}%" }) {
+            RoiStore.setOverlayScale(this, 0.65f + it / 100f); reloadOverlay()
+        }
+
+        col.addView(TextView(this).apply { text = "\n로그" })
+        logView = TextView(this).also { col.addView(it) }
         setContentView(root)
         LogBus.listener = { runOnUiThread { logView.text = LogBus.lines.joinToString("\n"); refreshStatus() } }
         logView.text = LogBus.lines.joinToString("\n")
-        Updater.check(this, manual = false)
+        Updater.check(this, false)
+    }
+
+    private fun reloadOverlay() {
+        if (CaptureService.instance?.running == true)
+            startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_RELOAD_OVERLAY))
     }
 
     override fun onResume() { super.onResume(); refreshStatus() }
@@ -113,8 +110,7 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 100 && resultCode == RESULT_OK && data != null) {
-            val i = Intent(this, CaptureService::class.java).putExtra("code", resultCode).putExtra("data", data)
-            startForegroundService(i)
+            startForegroundService(Intent(this, CaptureService::class.java).putExtra("code", resultCode).putExtra("data", data))
             Toast.makeText(this, "감지 시작. 게임으로 가세요", Toast.LENGTH_SHORT).show()
         } else if (requestCode == 100) {
             Toast.makeText(this, "화면공유가 거부됐습니다", Toast.LENGTH_SHORT).show()

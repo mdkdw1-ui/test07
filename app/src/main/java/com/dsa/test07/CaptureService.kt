@@ -1,10 +1,10 @@
 package com.dsa.test07
 
 import android.app.*
-import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.*
+import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -12,13 +12,16 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.*
 import android.provider.Settings
+import android.util.TypedValue
 import android.view.*
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 class CaptureService : Service() {
     private var projection: MediaProjection? = null
@@ -26,49 +29,68 @@ class CaptureService : Service() {
     private var reader: ImageReader? = null
     private var handler: Handler? = null
     private var thread: HandlerThread? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     @Volatile var running = false
     @Volatile var paused = false
-    private var screenW = 0; private var screenH = 0
-    private val lastTap = mutableMapOf<String, Long>()
-    private val wasActive = mutableMapOf<String, Boolean>()
+    @Volatile var adjusting = false
+    @Volatile private var returnGen = 0
+
+    private var screenW = 0
+    private var screenH = 0
+    private var capW = 0
+    private var capH = 0
     private var lastFrame = 0L
     private var lastLog = 0L
+    private var lastUiUpdate = 0L
+    private var lastAnyTap = 0L
+    private var pendingReturnRunnable: Runnable? = null
+
+    private val lastTap = mutableMapOf<String, Long>()
+    private val armed = mutableMapOf<String, Boolean>()
+    private val confirmCount = mutableMapOf<String, Int>()
+    private val metrics = linkedMapOf<String, String>()
+
     private var overlayBtn: LinearLayout? = null
+    private var detailBox: LinearLayout? = null
     private var pauseBtn: Button? = null
+    private var adjustBtn: Button? = null
+    private var foldBtn: Button? = null
     private var statusTv: TextView? = null
     private var metricsTv: TextView? = null
-    private var lastAnyTap = 0L
-    private val metrics = mutableMapOf<String, String>()
     private val markers = mutableListOf<View>()
-    var adjusting = false
+    private var gaugeBox: View? = null
 
     override fun onBind(intent: Intent?) = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) { stopAll(); stopSelf(); return START_NOT_STICKY }
-        if (intent?.action == ACTION_ADJUST) { adjusting = !adjusting; refreshMarkers(); return START_STICKY }
+        when (intent?.action) {
+            ACTION_STOP -> { stopAll(); stopSelf(); return START_NOT_STICKY }
+            ACTION_ADJUST -> { toggleAdjust(); return START_STICKY }
+            ACTION_RELOAD_OVERLAY -> { mainHandler.post { rebuildOverlay() }; return START_STICKY }
+        }
         val code = intent?.getIntExtra("code", 0) ?: 0
         @Suppress("DEPRECATION") val data: Intent? = intent?.getParcelableExtra("data")
         if (data == null) { stopSelf(); return START_NOT_STICKY }
+
+        stopAll()
         startForegroundWithNotif()
-        val wm = getSystemService(WindowManager::class.java)
-        val bounds = wm.currentWindowMetrics.bounds
-        screenW = bounds.width(); screenH = bounds.height()
-        val mpm = getSystemService(MediaProjectionManager::class.java)
-        projection = mpm.getMediaProjection(code, data)
+        updateScreenSize()
+
+        projection = getSystemService(MediaProjectionManager::class.java).getMediaProjection(code, data)
         projection?.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() { stopAll() }
-        }, Handler(Looper.getMainLooper()))
-        // 배터리 절약: 절반 해상도, 400ms 간격 분석
-        val w = max(320, screenW / 2); val h = max(240, screenH / 2)
-        reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+            override fun onStop() { stopAll(); stopSelf() }
+        }, mainHandler)
+
+        capW = max(320, screenW / 2); capH = max(240, screenH / 2)
+        reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
         thread = HandlerThread("capture").apply { start() }
         handler = Handler(thread!!.looper)
         display = projection?.createVirtualDisplay(
-            "test07", w, h, resources.displayMetrics.densityDpi,
+            "test07", capW, capH, resources.displayMetrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, handler
         )
-        running = true; instance = this
+        running = true; paused = false; adjusting = false; instance = this
         reader?.setOnImageAvailableListener({ r -> onFrame(r) }, handler)
         showOverlayButton()
         LogBus.add("감지 시작 ${screenW}x$screenH")
@@ -76,303 +98,440 @@ class CaptureService : Service() {
     }
 
     private fun startForegroundWithNotif() {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel("cap", "자동누르기", NotificationManager.IMPORTANCE_LOW))
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel("cap", "자동누르기", NotificationManager.IMPORTANCE_LOW)
+        )
         val notif = NotificationCompat.Builder(this, "cap")
-            .setContentTitle("자동누르기 감지 중").setSmallIcon(android.R.drawable.ic_media_play).build()
-        if (Build.VERSION.SDK_INT >= 29)
-            startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            .setContentTitle("자동누르기 감지 중")
+            .setSmallIcon(android.R.drawable.ic_media_play).build()
+        if (Build.VERSION.SDK_INT >= 29) startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         else startForeground(1, notif)
     }
 
+    private fun updateScreenSize(): Boolean {
+        val wm = getSystemService(WindowManager::class.java)
+        val (bw, bh) = if (Build.VERSION.SDK_INT >= 30) {
+            val b = wm.maximumWindowMetrics.bounds; b.width() to b.height()
+        } else {
+            val pt = Point(); @Suppress("DEPRECATION") wm.defaultDisplay.getRealSize(pt); pt.x to pt.y
+        }
+        val changed = bw != screenW || bh != screenH
+        screenW = bw; screenH = bh
+        return changed
+    }
+
+    private fun recreateCaptureIfNeeded() {
+        val newW = max(320, screenW / 2); val newH = max(240, screenH / 2)
+        if (!running || (newW == capW && newH == capH)) return
+        try {
+            val old = reader; old?.setOnImageAvailableListener(null, null)
+            val nr = ImageReader.newInstance(newW, newH, PixelFormat.RGBA_8888, 2)
+            display?.resize(newW, newH, resources.displayMetrics.densityDpi)
+            display?.surface = nr.surface
+            nr.setOnImageAvailableListener({ r -> onFrame(r) }, handler)
+            reader = nr; capW = newW; capH = newH; old?.close()
+            LogBus.add("회전 감지 → 캡처 ${capW}x$capH")
+        } catch (e: Exception) { LogBus.add("캡처 재조정 실패: ${e.message}") }
+    }
+
     private fun onFrame(r: ImageReader) {
-        val image = try { r.acquireLatestImage() } catch (e: Exception) { null } ?: return
+        val image = try { r.acquireLatestImage() } catch (_: Exception) { null } ?: return
         try {
             val now = System.currentTimeMillis()
-            if (!running || paused || adjusting || now - lastFrame < 400) return
-            // 가로/세로 전환 시 탭 좌표 기준 갱신
-            try {
-                val b = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
-                if (b.width() != screenW || b.height() != screenH) {
-                    screenW = b.width(); screenH = b.height()
-                    Handler(Looper.getMainLooper()).post { repositionOverlay() }
-                }
-            } catch (e: Exception) {}
-            lastFrame = now
-            val plane = image.planes[0]
-            val buf = plane.buffer; val rowStride = plane.rowStride; val pixStride = plane.pixelStride
+            if (!running || paused || adjusting || now - lastFrame < 250L) return
+            if (updateScreenSize()) {
+                mainHandler.post { recreateCaptureIfNeeded(); rebuildOverlay() }
+                return
+            }
             val w = image.width; val h = image.height
+            if (abs(w - capW) > 4 || abs(h - capH) > 4) return
+            lastFrame = now
+
+            val plane = image.planes[0]
+            val buf = plane.buffer; val rowStride = plane.rowStride; val pixStride = plane.pixelStride; val cap = buf.capacity()
             val threshold = RoiStore.threshold(this)
             val cooldown = RoiStore.cooldownMs(this)
-            var weaponTappedThisFrame = false
-            for (roi in RoiStore.load(this)) {
-                if (!roi.enabled) continue
-                val cx = (roi.x * w).toInt(); val cy = (roi.y * h).toInt()
-                val rad = if (roi.head || roi.id == "purple_big") max(12, min(w, h) / 18) else max(6, min(w, h) / 40)
-                var total = 0; var vivid = 0; var blue = 0; var bright = 0; var pink = 0
-                var yy = max(0, cy - rad)
-                while (yy < min(h, cy + rad)) {
-                    var xx = max(0, cx - rad)
-                    while (xx < min(w, cx + rad)) {
-                        val i = yy * rowStride + xx * pixStride
-                        if (i + 2 < buf.capacity()) {
-                            val red = buf.get(i).toInt() and 0xFF
-                            val green = buf.get(i + 1).toInt() and 0xFF
-                            val blueC = buf.get(i + 2).toInt() and 0xFF
-                            total++
-                            val mx = max(red, max(green, blueC)); val mn = min(red, min(green, blueC))
-                            // 채도 높고 밝은 픽셀 = 파랑·노랑·보라·빨강·녹색 아이콘
-                            if (mx > 110 && mx - mn > 70) vivid++
-                            if (mx > 200 && mx - mn > 100) bright++
-                            if (blueC > 90 && green > 70 && blueC > red + 20 && blueC >= green - 40) blue++ // 하늘색 포함
-                            if (red > 130 && blueC > 80 && red > green + 30 && blueC > green + 5) pink++ // 분홍·보라 글로우
-                        }
-                        xx += 3
-                    }
-                    yy += 3
-                }
-                if (total == 0) continue
-                val vividRatio = vivid.toFloat() / total
-                val brightRatio = bright.toFloat() / total
-                val blueRatio = blue.toFloat() / total
-                val pinkRatio = pink.toFloat() / total
-                // 모자얼굴 게이지 바: 얼굴 왼쪽으로 뻗은 바가 끝까지 하늘색으로 찼는지 측정
-                var gaugeRatio = 0f
+            val rois = RoiStore.load(this)
+            var weaponTapped = false
+            metrics.clear()
+
+            for (roi in rois) {
+                if (!roi.enabled) { confirmCount[roi.id] = 0; armed[roi.id] = true; continue }
+                val ratio: Float; val isActive: Boolean; val isReset: Boolean
+
                 if (roi.head) {
-                    var gTotal = 0; var gBlue = 0
-                    val gy = ((roi.y + 0.035f) * h).toInt()
-                    var gx = ((roi.x - 0.135f) * w).toInt()
-                    val gxEnd = ((roi.x - 0.015f) * w).toInt()
-                    while (gx < gxEnd) {
-                        var dy = -2
-                        while (dy <= 2) {
-                            val yy2 = gy + dy
-                            if (gx in 0 until w && yy2 in 0 until h) {
-                                val i = yy2 * rowStride + gx * pixStride
-                                if (i + 2 < buf.capacity()) {
-                                    val red = buf.get(i).toInt() and 0xFF
-                                    val green = buf.get(i + 1).toInt() and 0xFF
-                                    val blueC = buf.get(i + 2).toInt() and 0xFF
-                                    gTotal++
-                                    if (blueC > 110 && green > 90 && blueC > red + 30) gBlue++
+                    var gt = 0; var gf = 0
+                    val x0 = max(0, ((roi.x + RoiStore.GAUGE_DX_START) * w).toInt())
+                    val x1 = min(w - 1, ((roi.x + RoiStore.GAUGE_DX_END) * w).toInt())
+                    val y0 = max(0, ((roi.y + RoiStore.GAUGE_DY - RoiStore.GAUGE_HALF_H) * h).toInt())
+                    val y1 = min(h - 1, ((roi.y + RoiStore.GAUGE_DY + RoiStore.GAUGE_HALF_H) * h).toInt())
+                    var gx = x0
+                    while (gx <= x1) {
+                        var gy = y0
+                        while (gy <= y1) {
+                            val i = gy * rowStride + gx * pixStride
+                            if (i >= 0 && i + 2 < cap) {
+                                val rd = buf.get(i).toInt() and 0xFF
+                                val gr = buf.get(i + 1).toInt() and 0xFF
+                                val bl = buf.get(i + 2).toInt() and 0xFF
+                                gt++
+                                if ((bl > 115 && gr > 95 && bl > rd + 25) || (rd > 175 && gr > 215 && bl > 215)) gf++
+                            }
+                            gy++
+                        }
+                        gx += 2
+                    }
+                    if (gt == 0) continue
+                    ratio = gf.toFloat() / gt
+                    isActive = ratio >= 0.85f; isReset = ratio <= 0.55f
+                } else {
+                    val cx = (roi.x * w).toInt(); val cy = (roi.y * h).toInt()
+                    val base = min(w, h)
+                    val outerR = if (roi.id == "purple_big") max(16, (base * 0.048f).toInt()) else max(13, (base * 0.040f).toInt())
+                    val innerR = (outerR * 0.50f).toInt()
+                    var tot = 0; var pnk = 0; var hi = 0; var satHi = 0
+                    var yy = max(0, cy - outerR); val yyEnd = min(h - 1, cy + outerR)
+                    while (yy <= yyEnd) {
+                        val dy = abs(yy - cy)
+                        var xx = max(0, cx - outerR); val xxEnd = min(w - 1, cx + outerR)
+                        while (xx <= xxEnd) {
+                            if (abs(xx - cx) + dy in innerR..outerR) {
+                                val i = yy * rowStride + xx * pixStride
+                                if (i >= 0 && i + 2 < cap) {
+                                    val rd = buf.get(i).toInt() and 0xFF
+                                    val gr = buf.get(i + 1).toInt() and 0xFF
+                                    val bl = buf.get(i + 2).toInt() and 0xFF
+                                    tot++
+                                    val mx = max(rd, max(gr, bl)); val mn = min(rd, min(gr, bl))
+                                    if (rd > 140 && bl > 100 && rd > gr + 25 && bl > gr + 10) pnk++
+                                    if (rd + gr + bl >= 600) hi++
+                                    if (mx > 190 && mx - mn > 60) satHi++
                                 }
                             }
-                            dy += 2
+                            xx += 2
                         }
-                        gx += 3
+                        yy += 2
                     }
-                    if (gTotal > 0) gaugeRatio = gBlue.toFloat() / gTotal
-                }
-                // 무기칸: 테두리 색만으로는 누르지 않음. 활성화 글로우(밝기+채도 동시)가 강할 때만
-                val ratio = when { roi.head -> gaugeRatio; roi.weapon -> brightRatio; else -> pinkRatio }
-                // 게이지/활성화가 가득 찬 상태일 때만 클릭. 배경 수치(분홍16%·밝음16%)에서는 클릭 안 함
-                val active = when {
-                    roi.head -> gaugeRatio >= 0.85f
-                    roi.weapon -> brightRatio >= max(threshold * 2.2f, 0.40f) && vividRatio >= 0.50f
-                    else -> pinkRatio >= 0.25f && vividRatio >= 0.35f
-                }
-                if (now - lastLog >= 2000) {
-                    Handler(Looper.getMainLooper()).post {
-                        LogBus.add("${roi.label} 채도${(vividRatio*100).toInt()}% 밝음${(brightRatio*100).toInt()}% 파랑${(blueRatio*100).toInt()}% 분홍${(pinkRatio*100).toInt()}% ${if (active) "활성" else "대기"}")
+                    if (tot == 0) continue
+                    if (roi.weapon) {
+                        ratio = max(hi.toFloat() / tot, satHi.toFloat() / tot * 0.85f)
+                        isActive = ratio >= max(0.32f, threshold + 0.08f)
+                        isReset = ratio <= max(0.20f, threshold - 0.05f)
+                    } else {
+                        ratio = pnk.toFloat() / tot
+                        isActive = ratio >= max(0.32f, threshold)
+                        isReset = ratio <= max(0.16f, threshold * 0.55f)
                     }
                 }
-                wasActive[roi.id] = active
-                metrics[roi.id] = "${roi.label} ${when { roi.head -> "게이지" + (gaugeRatio*100).toInt(); roi.id == "purple_big" -> "분홍" + (pinkRatio*100).toInt(); else -> "밝음" + (brightRatio*100).toInt() }}%${if (active) "●" else ""}"
-                // 활성화가 유지되는 동안 쿨다운마다 다시 탭. 동시 탭 충돌 방지로 전체 간격 300ms
+
+                val isArmed = armed[roi.id] ?: true
+                if (isActive) confirmCount[roi.id] = (confirmCount[roi.id] ?: 0) + 1
+                else if (isReset) { confirmCount[roi.id] = 0; armed[roi.id] = true }
+                else confirmCount[roi.id] = 0
+
+                val pct = (ratio * 100).toInt()
+                metrics[roi.id] = "${roi.shortLabel}${pct}%${if (isActive) "●" else if (!(armed[roi.id] ?: true)) "·" else ""}"
+
                 val last = lastTap[roi.id] ?: 0L
-                val roiCooldown = if (roi.head) max(cooldown, 10000L) else max(cooldown, 4000L)
-                if (active && now - last >= roiCooldown && now - lastAnyTap >= 300 && !(roi.weapon && weaponTappedThisFrame)) {
-                    lastAnyTap = now
-                    if (roi.weapon) weaponTappedThisFrame = true
-                    lastTap[roi.id] = now
-                    val tx = roi.x * screenW; val ty = roi.y * screenH
-                    Handler(Looper.getMainLooper()).post {
+                val cd = if (roi.head) max(cooldown, 4000L) else cooldown
+                val headRetry = roi.head && ratio >= 0.90f && now - last >= 12000L
+                val blocked = roi.weapon && pendingReturnRunnable != null
+                if ((isArmed || headRetry) && (confirmCount[roi.id] ?: 0) >= 2 && now - last >= cd &&
+                    now - lastAnyTap >= 400L && !(roi.weapon && weaponTapped) && !blocked
+                ) {
+                    armed[roi.id] = false; confirmCount[roi.id] = 0; lastTap[roi.id] = now; lastAnyTap = now
+                    if (roi.weapon) weaponTapped = true
+                    val tx = roi.x * screenW; val ty = roi.y * screenH; val ret = roi.returnToLeft
+                    mainHandler.post {
                         val svc = TapAccessibilityService.instance
-                        if (svc == null) LogBus.add("${roi.label} 감지됐지만 접근성 꺼짐")
-                        else { svc.tap(tx, ty); LogBus.add("${roi.label} 눌림 (${(ratio * 100).toInt()}%)") }
+                        if (svc == null) LogBus.add("${roi.label} 감지(접근성 꺼짐)")
+                        else {
+                            svc.tap(tx, ty); LogBus.add("${roi.label} 눌림 ($pct%)")
+                            if (ret) scheduleReturnToLeft(rois)
+                        }
                     }
                 }
             }
-            if (now - lastLog >= 500) {
-                val text = metrics.values.joinToString("  ")
-                Handler(Looper.getMainLooper()).post { metricsTv?.text = text }
+
+            if (now - lastUiUpdate >= 450L) {
+                lastUiUpdate = now
+                val v = metrics.values.toList()
+                val text = if (v.size > 3) v.take(3).joinToString("  ") + "\n" + v.drop(3).joinToString("  ") else v.joinToString("  ")
+                mainHandler.post { metricsTv?.text = text }
             }
-            if (now - lastLog >= 2000) lastLog = now
+            if (now - lastLog >= 2500L) {
+                lastLog = now
+                val s = metrics.values.joinToString(" ")
+                mainHandler.post { LogBus.add("측정: $s") }
+            }
         } finally { image.close() }
     }
 
-    private fun overlayParams(x: Int, y: Int, w: Int, h: Int) = WindowManager.LayoutParams(
-        w, h, x, y,
-        if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE,
-        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
-    ).apply { gravity = Gravity.TOP or Gravity.START }
+    private fun scheduleReturnToLeft(rois: List<Roi>) {
+        val left = rois.firstOrNull { it.id == "weapon_left" } ?: return
+        val delay = RoiStore.weaponReturnDelayMs(this)
+        val gen = ++returnGen
+        pendingReturnRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            pendingReturnRunnable = null
+            if (gen != returnGen || !running || paused || adjusting) return@Runnable
+            val svc = TapAccessibilityService.instance
+            val now = System.currentTimeMillis()
+            lastTap[left.id] = now; lastAnyTap = now
+            if (svc == null) LogBus.add("무기왼쪽 복귀 실패(접근성 꺼짐)")
+            else { svc.tap(left.x * screenW, left.y * screenH); LogBus.add("무기왼쪽 복귀 눌림") }
+            updateStatusText()
+        }
+        pendingReturnRunnable = r
+        mainHandler.postDelayed(r, delay)
+        LogBus.add("${"%.1f".format(delay / 1000f)}초 후 무기왼쪽 복귀")
+        updateStatusText()
+    }
+
+    private fun cancelPendingReturn() {
+        returnGen++
+        pendingReturnRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingReturnRunnable = null
+    }
+
+    private fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).roundToInt()
+    private fun sdp(v: Float) = max(1, (dp(v) * RoiStore.overlayScale(this)).roundToInt())
+
+    private fun overlayParams(x: Int, y: Int, w: Int, h: Int, touchable: Boolean = true): WindowManager.LayoutParams {
+        val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+            (if (touchable) 0 else WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+        return WindowManager.LayoutParams(
+            w, h, x, y,
+            if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE,
+            flags, PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= 28) layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+    }
 
     private fun showOverlayButton() {
         if (!Settings.canDrawOverlays(this) || overlayBtn != null) return
         val wm = getSystemService(WindowManager::class.java)
-        fun bigBtn(label: String, color: Int, action: () -> Unit) = Button(this).apply {
-            text = label; textSize = 13f; setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(0xE6000000.toInt()); cornerRadius = 18f; setStroke(3, Color.WHITE)
+        val scale = RoiStore.overlayScale(this)
+        val expanded = RoiStore.overlayExpanded(this)
+
+        fun miniBtn(label: String, color: Int, action: () -> Unit) = Button(this).apply {
+            text = label; setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f * scale)
+            setTypeface(typeface, Typeface.BOLD); setTextColor(color); isAllCaps = false
+            minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+            setPadding(sdp(6f), sdp(2f), sdp(6f), sdp(2f))
+            background = GradientDrawable().apply {
+                setColor(0x66000000); cornerRadius = sdp(6f).toFloat(); setStroke(max(1, dp(0.8f)), 0x55FFFFFF)
             }
-            setTextColor(color); setPadding(10, 4, 10, 4)
             setOnClickListener { action() }
         }
+
         val status = TextView(this).apply {
-            text = "● 감지 중"; textSize = 11f; setTextColor(0xFF69F0AE.toInt())
-            setTypeface(typeface, android.graphics.Typeface.BOLD); gravity = Gravity.CENTER
-            setShadowLayer(6f, 2f, 2f, Color.BLACK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f * scale); setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START; setPadding(sdp(4f), 0, sdp(4f), 0)
+            setShadowLayer(3f, 1f, 1f, Color.BLACK)
         }
         statusTv = status
-        val pause = bigBtn("⏸ 멈춤", 0xFFFFEB3B.toInt()) { togglePause() }
-        pauseBtn = pause
-        val stop = bigBtn("■ 중단", 0xFFFF8A80.toInt()) { stopAll(); stopSelf() }
-        val metricsView = TextView(this).apply {
-            text = "수치 대기"; textSize = 9f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
-            setShadowLayer(4f, 1f, 1f, Color.BLACK)
-        }
-        metricsTv = metricsView
-        val tapTest = bigBtn("탭테스트", 0xFF80D8FF.toInt()) {
-            val svc = TapAccessibilityService.instance
-            if (svc == null) LogBus.add("탭 테스트 실패: 접근성 꺼짐")
-            else { svc.tap(screenW * 0.786f, screenH * 0.565f); LogBus.add("탭 테스트: 분홍보라 위치") }
-        }
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(pause, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
-            addView(stop, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
-        }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(0x99000000.toInt()); cornerRadius = 20f; setStroke(3, Color.WHITE)
+        val pause = miniBtn("⏸", 0xFFFFEB3B.toInt()) { togglePause() }.also { pauseBtn = it }
+        val adjust = miniBtn("◎", Color.WHITE) { toggleAdjust() }.also { adjustBtn = it }
+        val fold = miniBtn(if (expanded) "▴" else "▾", 0xFFE0E0E0.toInt()) {
+            val next = !RoiStore.overlayExpanded(this)
+            RoiStore.setOverlayExpanded(this, next)
+            detailBox?.visibility = if (next) View.VISIBLE else View.GONE
+            foldBtn?.text = if (next) "▴" else "▾"
+        }.also { foldBtn = it }
+        val stop = miniBtn("■", 0xFFFF8A80.toInt()) { stopAll(); stopSelf() }
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, sdp(26f)))
+            listOf(pause, adjust, fold, stop).forEach { b ->
+                addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, sdp(26f)).apply { leftMargin = sdp(3f) })
             }
-            setPadding(8, 4, 8, 8)
-            addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 30))
-            addView(metricsView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 26))
-            addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-            addView(tapTest, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 44))
         }
-        overlayBtn = box
-        val landscape = screenW > screenH
-        val bw = if (landscape) 460 else 360; val bh = if (landscape) 168 else 160
+        val metricsView = TextView(this).apply {
+            text = "수치 대기"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f * scale)
+            setTextColor(0xF0FFFFFF.toInt()); gravity = Gravity.CENTER
+            setPadding(sdp(2f), sdp(3f), sdp(2f), sdp(2f)); setShadowLayer(2f, 1f, 1f, Color.BLACK)
+        }.also { metricsTv = it }
+        val tapTest = miniBtn("분홍위치 탭테스트", 0xFF80D8FF.toInt()) {
+            val svc = TapAccessibilityService.instance
+            val t = RoiStore.load(this).firstOrNull { it.id == "purple_big" }
+            if (svc == null) LogBus.add("탭 테스트 실패: 접근성 꺼짐")
+            else if (t != null) { svc.tap(t.x * screenW, t.y * screenH); LogBus.add("탭 테스트: ${t.label}") }
+        }
+        val detail = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; visibility = if (expanded) View.VISIBLE else View.GONE
+            addView(metricsView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(tapTest, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, sdp(24f)).apply { topMargin = sdp(2f) })
+        }.also { detailBox = it }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(sdp(5f), sdp(3f), sdp(5f), sdp(3f))
+            alpha = RoiStore.overlayAlpha(this@CaptureService)
+            background = GradientDrawable().apply {
+                setColor(0xB0101418.toInt()); cornerRadius = sdp(10f).toFloat(); setStroke(max(1, dp(1f)), 0x66FFFFFF)
+            }
+            addView(topRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(detail, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }.also { overlayBtn = it }
+
+        val land = screenW > screenH
         val saved = RoiStore.overlayPos(this)
-        wm.addView(box, overlayParams(saved?.first ?: 24, saved?.second ?: if (landscape) 24 else 120, bw, bh))
-        attachLongDrag(box); attachLongDrag(status); attachLongDrag(pause); attachLongDrag(stop); attachLongDrag(tapTest)
+        val ix = saved?.first ?: if (land) (screenW * 0.28f).toInt() else dp(16f)
+        val iy = saved?.second ?: if (land) dp(6f) else dp(48f)
+        wm.addView(box, overlayParams(ix, iy, WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT))
+        updateStatusText()
+        listOf(box, status, pause, adjust, fold, stop, tapTest).forEach { attachLongDrag(it) }
         refreshMarkers()
     }
 
-    // 롱탭(400ms) 후 끌어서 오버레이 이동, 위치 저장. 짧은 탭은 버튼 클릭 그대로
+    private fun rebuildOverlay() {
+        val wm = getSystemService(WindowManager::class.java)
+        overlayBtn?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        overlayBtn = null
+        if (running) showOverlayButton()
+    }
+
     private fun attachLongDrag(view: View) {
         view.isClickable = true
-        var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var dragging = false
-        val handler = Handler(Looper.getMainLooper())
-        var longPress: Runnable? = null
+        var dx = 0f; var dy = 0f; var sx = 0; var sy = 0; var drag = false; var lp: Runnable? = null
         view.setOnTouchListener { _, ev ->
             val box = overlayBtn ?: return@setOnTouchListener false
-            val params = box.layoutParams as? WindowManager.LayoutParams ?: return@setOnTouchListener false
+            val p = box.layoutParams as? WindowManager.LayoutParams ?: return@setOnTouchListener false
             when (ev.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    downX = ev.rawX; downY = ev.rawY; startX = params.x; startY = params.y; dragging = false
-                    longPress = Runnable { dragging = true; statusTv?.text = "⠿ 이동 중"; LogBus.add("오버레이 이동 시작") }
-                    handler.postDelayed(longPress!!, 400); false
+                    dx = ev.rawX; dy = ev.rawY; sx = p.x; sy = p.y; drag = false
+                    lp = Runnable { drag = true; statusTv?.text = "⠿ 이동"; statusTv?.setTextColor(0xFF80D8FF.toInt()) }
+                    mainHandler.postDelayed(lp!!, 280L); false
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (dragging) {
-                        params.x = (startX + (ev.rawX - downX).toInt()).coerceIn(0, max(0, screenW - params.width))
-                        params.y = (startY + (ev.rawY - downY).toInt()).coerceIn(0, max(0, screenH - params.height))
-                        try { getSystemService(WindowManager::class.java).updateViewLayout(box, params) } catch (e: Exception) {}
+                    if (drag) {
+                        p.x = (sx + (ev.rawX - dx).toInt()).coerceIn(0, max(0, screenW - box.width.coerceAtLeast(100)))
+                        p.y = (sy + (ev.rawY - dy).toInt()).coerceIn(0, max(0, screenH - box.height.coerceAtLeast(60)))
+                        try { getSystemService(WindowManager::class.java).updateViewLayout(box, p) } catch (_: Exception) {}
                         true
                     } else false
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    longPress?.let { handler.removeCallbacks(it) }
-                    if (dragging) {
-                        RoiStore.saveOverlayPos(this, params.x, params.y)
-                        statusTv?.text = if (paused) "⏸ 멈춤 중" else "● 감지 중"
-                        LogBus.add("오버레이 위치 저장"); dragging = false; true
-                    } else false
+                    lp?.let { mainHandler.removeCallbacks(it) }
+                    if (drag) { RoiStore.saveOverlayPos(this, p.x, p.y); updateStatusText(); drag = false; true } else false
                 }
                 else -> false
             }
         }
     }
 
-    private fun togglePause() {
-        paused = !paused
-        if (!paused) { wasActive.clear(); lastTap.clear() }
-        pauseBtn?.text = if (paused) "▶ 재개" else "⏸ 멈춤"
+    private fun updateStatusText() {
+        val tv = statusTv ?: return
+        when {
+            adjusting -> { tv.text = "◎ 조정"; tv.setTextColor(0xFF80D8FF.toInt()) }
+            paused -> { tv.text = "⏸ 멈춤"; tv.setTextColor(0xFFFFEB3B.toInt()) }
+            pendingReturnRunnable != null -> { tv.text = "↩ 복귀"; tv.setTextColor(0xFF80D8FF.toInt()) }
+            else -> { tv.text = "● 감지"; tv.setTextColor(0xFF69F0AE.toInt()) }
+        }
+        pauseBtn?.text = if (paused) "▶" else "⏸"
         pauseBtn?.setTextColor(if (paused) 0xFF69F0AE.toInt() else 0xFFFFEB3B.toInt())
-        statusTv?.text = if (paused) "⏸ 멈춤 중 (감지·탭 안 함)" else "● 감지 중"
-        statusTv?.setTextColor(if (paused) 0xFFFFEB3B.toInt() else 0xFF69F0AE.toInt())
-        LogBus.add(if (paused) "일시멈춤" else "재개")
+        adjustBtn?.text = if (adjusting) "완료" else "◎"
+        adjustBtn?.setTextColor(if (adjusting) 0xFF80D8FF.toInt() else Color.WHITE)
     }
 
-    private fun repositionOverlay() {
-        val btn = overlayBtn ?: return
+    private fun togglePause() {
+        paused = !paused
+        if (paused) cancelPendingReturn() else { armed.clear(); confirmCount.clear(); lastTap.clear() }
+        updateStatusText(); LogBus.add(if (paused) "일시멈춤" else "감지 재개")
+    }
+
+    private fun toggleAdjust() {
+        adjusting = !adjusting
+        if (adjusting) cancelPendingReturn() else { armed.clear(); confirmCount.clear() }
+        updateStatusText(); refreshMarkers()
+    }
+
+    private fun removeMarkers() {
         val wm = getSystemService(WindowManager::class.java)
-        val landscape = screenW > screenH
-        val params = btn.layoutParams as? WindowManager.LayoutParams ?: return
-        params.width = if (landscape) 460 else 360
-        params.height = if (landscape) 168 else 160
-        if (RoiStore.overlayPos(this) == null) { params.x = 24; params.y = if (landscape) 24 else 120 }
-        try { wm.updateViewLayout(btn, params) } catch (e: Exception) {}
-        refreshMarkers()
+        markers.forEach { try { wm.removeView(it) } catch (_: Exception) {} }; markers.clear()
+        gaugeBox?.let { try { wm.removeView(it) } catch (_: Exception) {} }; gaugeBox = null
     }
 
     private fun refreshMarkers() {
+        removeMarkers()
+        if (!running || !adjusting || !Settings.canDrawOverlays(this)) return
         val wm = getSystemService(WindowManager::class.java)
-        markers.forEach { try { wm.removeView(it) } catch (e: Exception) {} }
-        markers.clear()
-        if (!running || !Settings.canDrawOverlays(this)) return
-        LogBus.add(if (adjusting) "위치 조정 켬: 표시를 끌어 아이콘 위에 맞추세요" else "감지 위치 표시 중")
         val rois = RoiStore.load(this)
+        LogBus.add("위치 조정 켬: 원을 맞추고 [완료]를 누르세요")
+
+        fun updateGauge(h: Roi) {
+            val gx0 = ((h.x + RoiStore.GAUGE_DX_START) * screenW).toInt()
+            val gx1 = ((h.x + RoiStore.GAUGE_DX_END) * screenW).toInt()
+            val gy0 = ((h.y + RoiStore.GAUGE_DY - RoiStore.GAUGE_HALF_H) * screenH).toInt()
+            val gy1 = ((h.y + RoiStore.GAUGE_DY + RoiStore.GAUGE_HALF_H) * screenH).toInt()
+            val gw = max(20, gx1 - gx0); val gh = max(12, gy1 - gy0)
+            val v = gaugeBox ?: View(this).apply {
+                background = GradientDrawable().apply { setColor(0x2200E5FF); setStroke(max(2, dp(1.5f)), 0xFF00E5FF.toInt()) }
+            }.also { gaugeBox = it; wm.addView(it, overlayParams(gx0, gy0, gw, gh, false)) }
+            val p = v.layoutParams as WindowManager.LayoutParams
+            p.x = gx0; p.y = gy0; p.width = gw; p.height = gh
+            try { wm.updateViewLayout(v, p) } catch (_: Exception) {}
+        }
+
         for (roi in rois) {
+            val sc = when { !roi.enabled -> 0x669E9E9E; roi.head -> 0xCC00E5FF.toInt(); roi.weapon -> 0xCCFFCA28.toInt(); else -> 0xCCFF4081.toInt() }
+            val fc = when { !roi.enabled -> 0x11000000; roi.head -> 0x2200E5FF; roi.weapon -> 0x22FFCA28; else -> 0x22FF4081 }
             val tv = TextView(this).apply {
-                text = roi.label; setTextColor(0xCCFFFFFF.toInt()); textSize = 9f
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-                setShadowLayer(6f, 2f, 2f, Color.BLACK)
-                background = android.graphics.drawable.GradientDrawable().apply {
-                    shape = android.graphics.drawable.GradientDrawable.OVAL
-                    setColor(0x33FF1744.toInt()); setStroke(3, 0x88FFFFFF.toInt())
-                }
+                text = if (roi.enabled) "${roi.shortLabel}\n+" else "${roi.shortLabel}(끔)"
+                setTextColor(Color.WHITE); setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
+                setTypeface(typeface, Typeface.BOLD); setShadowLayer(4f, 1f, 1f, Color.BLACK)
+                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(fc); setStroke(max(2, dp(1.5f)), sc) }
                 gravity = Gravity.CENTER
             }
-            val size = 100
-            // 표시 마커가 실제 탭 위치보다 오른쪽에 보여 표시만 화면 너비 4% 왼쪽으로 보정 (탭 좌표 유지)
-            val markerOffsetX = (screenW * 0.04f).toInt()
-            val params = overlayParams((roi.x * screenW).toInt() - size / 2 - markerOffsetX, (roi.y * screenH).toInt() - size / 2, size, size)
-            var downX = 0f; var downY = 0f; var startX = 0; var startY = 0
+            val sz = if (roi.head || roi.id == "purple_big") dp(38f) else dp(32f)
+            val p = overlayParams((roi.x * screenW).toInt() - sz / 2, (roi.y * screenH).toInt() - sz / 2, sz, sz, true)
+            var dx = 0f; var dy = 0f; var sx = 0; var sy = 0
             tv.setOnTouchListener { _, ev ->
                 when (ev.action) {
-                    MotionEvent.ACTION_DOWN -> { downX = ev.rawX; downY = ev.rawY; startX = params.x; startY = params.y; true }
+                    MotionEvent.ACTION_DOWN -> { dx = ev.rawX; dy = ev.rawY; sx = p.x; sy = p.y; true }
                     MotionEvent.ACTION_MOVE -> {
-                        params.x = (startX + (ev.rawX - downX).toInt()).coerceIn(-size/2, screenW - size/2)
-                        params.y = (startY + (ev.rawY - downY).toInt()).coerceIn(-size/2, screenH - size/2)
-                        wm.updateViewLayout(tv, params); true
+                        p.x = (sx + (ev.rawX - dx).toInt()).coerceIn(-sz / 2, screenW - sz / 2)
+                        p.y = (sy + (ev.rawY - dy).toInt()).coerceIn(-sz / 2, screenH - sz / 2)
+                        wm.updateViewLayout(tv, p)
+                        if (roi.head) {
+                            roi.x = ((p.x + sz / 2).toFloat() / screenW).coerceIn(0f, 1f)
+                            roi.y = ((p.y + sz / 2).toFloat() / screenH).coerceIn(0f, 1f)
+                            updateGauge(roi)
+                        }
+                        true
                     }
                     MotionEvent.ACTION_UP -> {
-                        roi.x = ((params.x + size / 2 + markerOffsetX).toFloat() / screenW).coerceIn(0f, 1f)
-                        roi.y = ((params.y + size / 2).toFloat() / screenH).coerceIn(0f, 1f)
-                        RoiStore.save(this, rois); LogBus.add("${roi.label} 위치 저장 x${"%.3f".format(roi.x)} y${"%.3f".format(roi.y)}"); true
+                        roi.x = ((p.x + sz / 2).toFloat() / screenW).coerceIn(0f, 1f)
+                        roi.y = ((p.y + sz / 2).toFloat() / screenH).coerceIn(0f, 1f)
+                        RoiStore.save(this, rois)
+                        if (roi.head) updateGauge(roi)
+                        LogBus.add("${roi.label} 저장 x${"%.3f".format(roi.x)} y${"%.3f".format(roi.y)}")
+                        true
                     }
                     else -> false
                 }
             }
-            markers.add(tv); wm.addView(tv, params)
+            markers.add(tv); wm.addView(tv, p)
+            if (roi.head) updateGauge(roi)
         }
     }
 
     private fun stopAll() {
-        running = false; paused = false
+        running = false; paused = false; adjusting = false; cancelPendingReturn()
         val wm = getSystemService(WindowManager::class.java)
-        overlayBtn?.let { try { wm.removeView(it) } catch (e: Exception) {} }; overlayBtn = null
-        markers.forEach { try { wm.removeView(it) } catch (e: Exception) {} }; markers.clear()
-        try { display?.release() } catch (e: Exception) {}
-        try { reader?.close() } catch (e: Exception) {}
-        try { projection?.stop() } catch (e: Exception) {}
-        thread?.quitSafely()
+        overlayBtn?.let { try { wm.removeView(it) } catch (_: Exception) {} }; overlayBtn = null
+        removeMarkers()
+        try { reader?.setOnImageAvailableListener(null, null) } catch (_: Exception) {}
+        try { display?.release() } catch (_: Exception) {}; display = null
+        try { reader?.close() } catch (_: Exception) {}; reader = null
+        try { projection?.stop() } catch (_: Exception) {}; projection = null
+        try { thread?.quitSafely() } catch (_: Exception) {}; thread = null; handler = null
         if (instance === this) instance = null
         LogBus.add("감지 중지")
     }
@@ -380,7 +539,9 @@ class CaptureService : Service() {
     override fun onDestroy() { stopAll(); super.onDestroy() }
 
     companion object {
-        const val ACTION_STOP = "stop"; const val ACTION_ADJUST = "adjust"
+        const val ACTION_STOP = "stop"
+        const val ACTION_ADJUST = "adjust"
+        const val ACTION_RELOAD_OVERLAY = "reload_overlay"
         @Volatile var instance: CaptureService? = null
     }
 }
