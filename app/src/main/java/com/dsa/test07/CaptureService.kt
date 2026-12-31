@@ -307,7 +307,7 @@ class CaptureService : Service() {
                 val cd = if (roi.head) max(cooldown, 4000L) else cooldown
                 val needFrames = if (roi.head) 3 else 2
                 val headRetry = roi.head && ratio >= 0.98f && lR >= 0.98f && rR >= 0.98f && headBlueRatio >= 0.45f && now - last >= 30000L
-                val purpleRetry = isPurple && !purpleBanned && ratio >= 0.45f && now - last >= 4000L
+                val purpleRetry = isPurple && !purpleBanned && ratio >= 0.45f && now - last >= 5000L
                 val blocked = roi.weapon && pendingReturnRunnable != null
 
                 if ((isArmed || headRetry || purpleRetry) && (confirmCount[roi.id] ?: 0) >= needFrames &&
@@ -315,15 +315,15 @@ class CaptureService : Service() {
                 ) {
                     val tag = if (purpleRetry && !isArmed) "(재시도)" else if (headRetry && !isArmed) "(재확인)" else ""
                     armed[roi.id] = false; confirmCount[roi.id] = 0; lastTap[roi.id] = now
-                    lastAnyTap = if (isPurple) now + 550L else now
+                    lastAnyTap = if (isPurple) now + 1400L else now
                     if (roi.weapon) weaponTapped = true
                     val tx = roi.x * screenW; val ty = roi.y * screenH; val ret = roi.returnToLeft
                     mainHandler.post {
                         val svc = TapAccessibilityService.instance
                         if (svc == null) LogBus.add("${roi.label} 감지(접근성 꺼짐)")
                         else if (isPurple) {
-                            svc.holdDragRelease(tx, ty, screenW * ENEMY_TARGET_X, screenH * ENEMY_TARGET_Y, PURPLE_HOLD_MS, PURPLE_DRAG_MS)
-                            LogBus.add("${roi.label} 길게끌기$tag ($pct%)")
+                            svc.longPress(tx, ty, PURPLE_HOLD_MS)
+                            LogBus.add("${roi.label} 길게누름$tag ($pct%)")
                         } else {
                             svc.tap(tx, ty); LogBus.add("${roi.label} 눌림$tag ($pct%)")
                             if (ret) scheduleReturnToLeft(rois)
@@ -436,13 +436,13 @@ class CaptureService : Service() {
             setTextColor(0xF0FFFFFF.toInt()); gravity = Gravity.CENTER
             setPadding(sdp(2f), sdp(3f), sdp(2f), sdp(2f)); setShadowLayer(2f, 1f, 1f, Color.BLACK)
         }.also { metricsTv = it }
-        val tapTest = miniBtn("분홍위치 끌기테스트", 0xFF80D8FF.toInt()) {
+        val tapTest = miniBtn("분홍 1.25초 테스트", 0xFF80D8FF.toInt()) {
             val svc = TapAccessibilityService.instance
             val t = RoiStore.load(this).firstOrNull { it.id == "purple_big" }
-            if (svc == null) LogBus.add("끌기 테스트 실패: 접근성 꺼짐")
+            if (svc == null) LogBus.add("길게누름 테스트 실패: 접근성 꺼짐")
             else if (t != null) {
-                svc.holdDragRelease(t.x * screenW, t.y * screenH, screenW * ENEMY_TARGET_X, screenH * ENEMY_TARGET_Y, PURPLE_HOLD_MS, PURPLE_DRAG_MS)
-                LogBus.add("끌기 테스트: ${t.label}")
+                svc.longPress(t.x * screenW, t.y * screenH, PURPLE_HOLD_MS)
+                LogBus.add("길게누름 테스트: ${t.label}")
             }
         }
         val detail = LinearLayout(this).apply {
@@ -643,7 +643,7 @@ class CaptureService : Service() {
         private const val ORB_HALF_W = 0.015f
         private const val ORB_DY_TOP = -0.074f
         private const val ORB_DY_BOT = -0.044f
-        private const val PURPLE_HOLD_MS = 280L
+        private const val PURPLE_HOLD_MS = 1250L
         private const val PURPLE_DRAG_MS = 200L
         private const val ENEMY_TARGET_X = 0.52f
         private const val ENEMY_TARGET_Y = 0.48f
