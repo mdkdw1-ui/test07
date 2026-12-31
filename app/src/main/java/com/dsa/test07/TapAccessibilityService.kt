@@ -3,6 +3,7 @@ package com.dsa.test07
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
+import android.os.Build
 import android.view.accessibility.AccessibilityEvent
 
 class TapAccessibilityService : AccessibilityService() {
@@ -12,14 +13,25 @@ class TapAccessibilityService : AccessibilityService() {
     override fun onDestroy() { if (instance === this) instance = null; super.onDestroy() }
 
     fun tap(x: Float, y: Float) {
-        // 60ms 점 탭은 게임이 눌림으로 안 받는 경우가 있어 140ms로 늘리고 미세 이동을 준다
-        val path = Path().apply { moveTo(x - 2f, y); lineTo(x + 2f, y) }
+        val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 140)).build()
-        val ok = dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCancelled(g: GestureDescription?) { LogBus.add("탭 취소됨 (${x.toInt()},${y.toInt()})") }
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 60)).build()
+        dispatchGesture(gesture, null, null)
+    }
+
+    fun holdDragRelease(sx: Float, sy: Float, ex: Float, ey: Float, holdMs: Long = 280L, dragMs: Long = 200L) {
+        if (Build.VERSION.SDK_INT < 26) { tap(sx, sy); return }
+        val holdPath = Path().apply { moveTo(sx, sy) }
+        val holdStroke = GestureDescription.StrokeDescription(holdPath, 0L, holdMs, true)
+        val holdGesture = GestureDescription.Builder().addStroke(holdStroke).build()
+        dispatchGesture(holdGesture, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                val dragPath = Path().apply { moveTo(sx, sy); lineTo(ex, ey) }
+                val dragStroke = holdStroke.continueStroke(dragPath, 0L, dragMs, false)
+                val dragGesture = GestureDescription.Builder().addStroke(dragStroke).build()
+                dispatchGesture(dragGesture, null, null)
+            }
         }, null)
-        if (!ok) LogBus.add("탭 전송 실패 (${x.toInt()},${y.toInt()})")
     }
 
     companion object { @Volatile var instance: TapAccessibilityService? = null }
