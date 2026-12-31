@@ -36,14 +36,10 @@ class CaptureService : Service() {
     @Volatile var adjusting = false
     @Volatile private var returnGen = 0
 
-    private var screenW = 0
-    private var screenH = 0
-    private var capW = 0
-    private var capH = 0
-    private var lastFrame = 0L
-    private var lastLog = 0L
-    private var lastUiUpdate = 0L
-    private var lastAnyTap = 0L
+    private var screenW = 0; private var screenH = 0
+    private var capW = 0; private var capH = 0
+    private var lastFrame = 0L; private var lastLog = 0L
+    private var lastUiUpdate = 0L; private var lastAnyTap = 0L
     private var pendingReturnRunnable: Runnable? = null
 
     private val lastTap = mutableMapOf<String, Long>()
@@ -74,10 +70,7 @@ class CaptureService : Service() {
         @Suppress("DEPRECATION") val data: Intent? = intent?.getParcelableExtra("data")
         if (data == null) { stopSelf(); return START_NOT_STICKY }
 
-        stopAll()
-        startForegroundWithNotif()
-        updateScreenSize()
-
+        stopAll(); startForegroundWithNotif(); updateScreenSize()
         projection = getSystemService(MediaProjectionManager::class.java).getMediaProjection(code, data)
         projection?.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() { stopAll(); stopSelf() }
@@ -103,8 +96,7 @@ class CaptureService : Service() {
             NotificationChannel("cap", "자동누르기", NotificationManager.IMPORTANCE_LOW)
         )
         val notif = NotificationCompat.Builder(this, "cap")
-            .setContentTitle("자동누르기 감지 중")
-            .setSmallIcon(android.R.drawable.ic_media_play).build()
+            .setContentTitle("자동누르기 감지 중").setSmallIcon(android.R.drawable.ic_media_play).build()
         if (Build.VERSION.SDK_INT >= 29) startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         else startForeground(1, notif)
     }
@@ -160,6 +152,7 @@ class CaptureService : Service() {
                 if (!roi.enabled) { confirmCount[roi.id] = 0; armed[roi.id] = true; continue }
                 val ratio: Float; val isActive: Boolean; val isReset: Boolean
                 var headBlueRatio = 0f; var lR = 0f; var rR = 0f
+                var purpleBanned = false
 
                 if (roi.head) {
                     var gt = 0; var gf = 0; var glt = 0; var glf = 0; var grt = 0; var grf = 0
@@ -214,11 +207,10 @@ class CaptureService : Service() {
                     lR = if (glt > 0) glf.toFloat() / glt else 0f
                     rR = if (grt > 0) grf.toFloat() / grt else 0f
                     headBlueRatio = hb.toFloat() / ht
-                    // 100% 완충 + 모자 파란색일 때만 활성 / 게이지가 확실히 빠진 뒤에만 재장전
                     isActive = ratio >= 0.96f && lR >= 0.95f && rR >= 0.95f && headBlueRatio >= 0.40f
                     isReset = ratio <= 0.20f || (ratio <= 0.40f && headBlueRatio <= 0.25f)
                 } else if (!roi.weapon) {
-                    // 분홍보라: 위쪽 halo 원 감지 (없음 2% vs 뜸 64~79%)
+                    // 1) 위쪽 halo 원 감지 (없음 2~3% vs 뜸 58~75%)
                     val x0 = max(0, ((roi.x - ORB_HALF_W) * w).toInt())
                     val x1 = min(w - 1, ((roi.x + ORB_HALF_W) * w).toInt())
                     val y0 = max(0, ((roi.y + ORB_DY_TOP) * h).toInt())
@@ -240,10 +232,35 @@ class CaptureService : Service() {
                         }
                         yy++
                     }
+                    // 2) 가운데 빨간 금지 표시(⊘) 감지 (없음 0% vs 금지 23%)
+                    val cx = (roi.x * w).toInt(); val cy = (roi.y * h).toInt()
+                    val rad = max(10, (min(w, h) * 0.030f).toInt()); val rad2 = rad * rad
+                    var bt = 0; var br = 0
+                    var by = max(0, cy - rad); val byEnd = min(h - 1, cy + rad)
+                    while (by <= byEnd) {
+                        val dy = by - cy; val dy2 = dy * dy
+                        var bx = max(0, cx - rad); val bxEnd = min(w - 1, cx + rad)
+                        while (bx <= bxEnd) {
+                            val dx = bx - cx
+                            if (dx * dx + dy2 <= rad2) {
+                                val i = by * rowStride + bx * pixStride
+                                if (i >= 0 && i + 2 < cap) {
+                                    val rd = buf.get(i).toInt() and 0xFF
+                                    val gr = buf.get(i + 1).toInt() and 0xFF
+                                    val bl = buf.get(i + 2).toInt() and 0xFF
+                                    bt++
+                                    if (rd > 145 && gr < 110 && bl < 115 && rd - gr > 75 && rd - bl > 65) br++
+                                }
+                            }
+                            bx++
+                        }
+                        by++
+                    }
                     if (ot == 0) continue
                     ratio = op.toFloat() / ot
-                    isActive = ratio >= 0.35f
-                    isReset = ratio <= 0.20f
+                    purpleBanned = bt > 0 && br.toFloat() / bt >= 0.08f
+                    isActive = !purpleBanned && ratio >= 0.35f
+                    isReset = purpleBanned || ratio <= 0.20f
                 } else {
                     val cx = (roi.x * w).toInt(); val cy = (roi.y * h).toInt()
                     val outerR = max(13, (min(w, h) * 0.040f).toInt())
@@ -281,14 +298,17 @@ class CaptureService : Service() {
 
                 val pct = (ratio * 100).toInt()
                 val dot = if (isActive) "●" else if (!(armed[roi.id] ?: true)) "·" else ""
-                metrics[roi.id] = if (roi.head) "${roi.shortLabel}$pct/${(headBlueRatio * 100).toInt()}%$dot" else "${roi.shortLabel}${pct}%$dot"
+                metrics[roi.id] = when {
+                    roi.head -> "${roi.shortLabel}$pct/${(headBlueRatio * 100).toInt()}%$dot"
+                    !roi.weapon -> "${roi.shortLabel}${pct}%${if (purpleBanned) "⊘" else dot}"
+                    else -> "${roi.shortLabel}${pct}%$dot"
+                }
 
                 val last = lastTap[roi.id] ?: 0L
                 val cd = if (roi.head) max(cooldown, 4000L) else cooldown
                 val needFrames = if (roi.head) 3 else 2
-                // 모자는 98%↑ 완전 정체 30초 후에만 재확인 / 분홍은 halo 45%↑ 유지 시 3.5초마다 재시도
                 val headRetry = roi.head && ratio >= 0.98f && lR >= 0.98f && rR >= 0.98f && headBlueRatio >= 0.45f && now - last >= 30000L
-                val purpleRetry = (!roi.head && !roi.weapon) && ratio >= 0.45f && now - last >= 3500L
+                val purpleRetry = (!roi.head && !roi.weapon) && !purpleBanned && ratio >= 0.45f && now - last >= 3500L
                 val blocked = roi.weapon && pendingReturnRunnable != null
 
                 if ((isArmed || headRetry || purpleRetry) && (confirmCount[roi.id] ?: 0) >= needFrames &&
@@ -390,8 +410,7 @@ class CaptureService : Service() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f * scale); setTypeface(typeface, Typeface.BOLD)
             gravity = Gravity.CENTER_VERTICAL or Gravity.START; setPadding(sdp(4f), 0, sdp(4f), 0)
             setShadowLayer(3f, 1f, 1f, Color.BLACK)
-        }
-        statusTv = status
+        }.also { statusTv = it }
         val pause = miniBtn("⏸", 0xFFFFEB3B.toInt()) { togglePause() }.also { pauseBtn = it }
         val adjust = miniBtn("◎", Color.WHITE) { toggleAdjust() }.also { adjustBtn = it }
         val fold = miniBtn(if (expanded) "▴" else "▾", 0xFFE0E0E0.toInt()) {
@@ -536,7 +555,6 @@ class CaptureService : Service() {
             try { wm.updateViewLayout(v, p) } catch (_: Exception) {}
         }
 
-    
         fun updateOrb(r: Roi) {
             val ox0 = ((r.x - ORB_HALF_W) * screenW).toInt()
             val ox1 = ((r.x + ORB_HALF_W) * screenW).toInt()
