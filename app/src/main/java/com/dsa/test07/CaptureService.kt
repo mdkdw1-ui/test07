@@ -60,6 +60,7 @@ class CaptureService : Service() {
     private var metricsTv: TextView? = null
     private val markers = mutableListOf<View>()
     private var gaugeBox: View? = null
+    private var orbBox: View? = null
 
     override fun onBind(intent: Intent?) = null
 
@@ -158,13 +159,17 @@ class CaptureService : Service() {
             for (roi in rois) {
                 if (!roi.enabled) { confirmCount[roi.id] = 0; armed[roi.id] = true; continue }
                 val ratio: Float; val isActive: Boolean; val isReset: Boolean
+                var headBlueRatio = 0f; var headFullForRetry = false
 
                 if (roi.head) {
-                    var gt = 0; var gf = 0; var lt = 0; var lf = 0; var rt = 0; var rf = 0
+                    // 게이지 바 정중앙 코어(halfH=0.0025): 배경 줄 제외로 100% 완충 정확 판별
+                    var gt = 0; var gf = 0; var glt = 0; var glf = 0; var grt = 0; var grf = 0
                     val x0 = max(0, ((roi.x + RoiStore.GAUGE_DX_START) * w).toInt())
                     val x1 = min(w - 1, ((roi.x + RoiStore.GAUGE_DX_END) * w).toInt())
-                    val y0 = max(0, ((roi.y + RoiStore.GAUGE_DY - RoiStore.GAUGE_HALF_H) * h).toInt())
-                    val y1 = min(h - 1, ((roi.y + RoiStore.GAUGE_DY + RoiStore.GAUGE_HALF_H) * h).toInt())
+                    val y0 = max(0, ((roi.y + RoiStore.GAUGE_DY - GAUGE_CORE_HALF_H) * h).toInt())
+                    val y1 = min(h - 1, ((roi.y + RoiStore.GAUGE_DY + GAUGE_CORE_HALF_H) * h).toInt())
+                    val segW = max(1, (x1 - x0) / 4)
+                    val leftEdge = x0 + segW; val rightEdge = x1 - segW
                     var gx = x0
                     while (gx <= x1) {
                         var gy = y0
@@ -174,50 +179,79 @@ class CaptureService : Service() {
                                 val rd = buf.get(i).toInt() and 0xFF
                                 val gr = buf.get(i + 1).toInt() and 0xFF
                                 val bl = buf.get(i + 2).toInt() and 0xFF
-                                gt++
-                                val filled = (bl > 115 && gr > 95 && bl > rd + 25) || (rd > 175 && gr > 215 && bl > 215)
-                                if (filled) gf++
-                                val frac = if (x1 > x0) (gx - x0).toFloat() / (x1 - x0) else 0f
-                                if (frac <= 0.18f) { lt++; if (filled) lf++ }
-                                if (frac >= 0.82f) { rt++; if (filled) rf++ }
+                                val fill = (bl > 115 && gr > 95 && bl > rd + 25) || (rd > 175 && gr > 215 && bl > 215)
+                                gt++; if (fill) gf++
+                                if (gx <= leftEdge) { glt++; if (fill) glf++ }
+                                if (gx >= rightEdge) { grt++; if (fill) grf++ }
                             }
                             gy++
                         }
                         gx += 2
                     }
-                    if (gt == 0) continue
-                    // 파란 머리 아이콘 중심부 파랑 비율
-                    var ht = 0; var hf = 0
-                    val hcx = (roi.x * w).toInt(); val hcy = (roi.y * h).toInt()
-                    val hr = max(10, (min(w, h) * 0.030f).toInt())
-                    var hy = max(0, hcy - hr)
-                    while (hy <= min(h - 1, hcy + hr)) {
-                        var hx = max(0, hcx - hr)
-                        while (hx <= min(w - 1, hcx + hr)) {
-                            val i = hy * rowStride + hx * pixStride
+                    // 모자 아이콘 자체 파란색 여부 동시 확인
+                    val cx = (roi.x * w).toInt(); val cy = (roi.y * h).toInt()
+                    val rad = max(12, (min(w, h) * 0.045f).toInt()); val rad2 = rad * rad
+                    var ht = 0; var hb = 0
+                    var yy = max(0, cy - rad); val yyEnd = min(h - 1, cy + rad)
+                    while (yy <= yyEnd) {
+                        val dy = yy - cy; val dy2 = dy * dy
+                        var xx = max(0, cx - rad); val xxEnd = min(w - 1, cx + rad)
+                        while (xx <= xxEnd) {
+                            val dx = xx - cx
+                            if (dx * dx + dy2 <= rad2) {
+                                val i = yy * rowStride + xx * pixStride
+                                if (i >= 0 && i + 2 < cap) {
+                                    val rd = buf.get(i).toInt() and 0xFF
+                                    val gr = buf.get(i + 1).toInt() and 0xFF
+                                    val bl = buf.get(i + 2).toInt() and 0xFF
+                                    ht++; if (bl > 115 && gr > 95 && bl > rd + 25) hb++
+                                }
+                            }
+                            xx += 2
+                        }
+                        yy += 2
+                    }
+                    if (gt == 0 || ht == 0) continue
+                    ratio = gf.toFloat() / gt
+                    val lR = if (glt > 0) glf.toFloat() / glt else 0f
+                    val rR = if (grt > 0) grf.toFloat() / grt else 0f
+                    headBlueRatio = hb.toFloat() / ht
+                    isActive = ratio >= 0.94f && lR >= 0.92f && rR >= 0.92f && headBlueRatio >= 0.35f
+                    isReset = ratio <= 0.45f || headBlueRatio <= 0.25f
+                    headFullForRetry = ratio >= 0.96f && lR >= 0.95f && rR >= 0.95f && headBlueRatio >= 0.45f
+                } else if (!roi.weapon) {
+                    // 분홍보라: 위쪽 동그란 준비 원(오브)만 정밀 감지 (없음 2% vs 뜸 75%)
+                    val x0 = max(0, ((roi.x - ORB_HALF_W) * w).toInt())
+                    val x1 = min(w - 1, ((roi.x + ORB_HALF_W) * w).toInt())
+                    val y0 = max(0, ((roi.y + ORB_DY_TOP) * h).toInt())
+                    val y1 = min(h - 1, ((roi.y + ORB_DY_BOT) * h).toInt())
+                    var ot = 0; var op = 0
+                    var yy = y0
+                    while (yy <= y1) {
+                        var xx = x0
+                        while (xx <= x1) {
+                            val i = yy * rowStride + xx * pixStride
                             if (i >= 0 && i + 2 < cap) {
                                 val rd = buf.get(i).toInt() and 0xFF
                                 val gr = buf.get(i + 1).toInt() and 0xFF
                                 val bl = buf.get(i + 2).toInt() and 0xFF
-                                ht++
-                                if (bl > 110 && bl > rd + 30 && gr > 80) hf++
+                                ot++
+                                if ((rd > 150 && bl > 120 && rd > gr + 20 && bl > gr + 10) || (rd > 210 && gr > 180 && bl > 200)) op++
                             }
-                            hx += 2
+                            xx++
                         }
-                        hy += 2
+                        yy++
                     }
-                    val leftRatio = if (lt > 0) lf.toFloat() / lt else 0f
-                    val rightRatio = if (rt > 0) rf.toFloat() / rt else 0f
-                    val headRatio = if (ht > 0) hf.toFloat() / ht else 0f
-                    ratio = min(gf.toFloat() / gt, min(leftRatio, rightRatio))
-                    isActive = ratio >= 0.85f && leftRatio >= 0.80f && rightRatio >= 0.80f && headRatio >= 0.12f
-                    isReset = ratio <= 0.55f
+                    if (ot == 0) continue
+                    ratio = op.toFloat() / ot
+                    isActive = ratio >= 0.40f
+                    isReset = ratio <= 0.15f
                 } else {
+                    // 무기 3종: 노란 풀밭 채도 오탐 방지(순수 밝기 r+g+b>=600)
                     val cx = (roi.x * w).toInt(); val cy = (roi.y * h).toInt()
-                    val base = min(w, h)
-                    val outerR = if (roi.id == "purple_big") max(16, (base * 0.048f).toInt()) else max(13, (base * 0.040f).toInt())
+                    val outerR = max(13, (min(w, h) * 0.040f).toInt())
                     val innerR = (outerR * 0.50f).toInt()
-                    var tot = 0; var pnk = 0; var hi = 0
+                    var tot = 0; var hi = 0
                     var yy = max(0, cy - outerR); val yyEnd = min(h - 1, cy + outerR)
                     while (yy <= yyEnd) {
                         val dy = abs(yy - cy)
@@ -229,10 +263,7 @@ class CaptureService : Service() {
                                     val rd = buf.get(i).toInt() and 0xFF
                                     val gr = buf.get(i + 1).toInt() and 0xFF
                                     val bl = buf.get(i + 2).toInt() and 0xFF
-                                    tot++
-                                    val mx = max(rd, max(gr, bl)); val mn = min(rd, min(gr, bl))
-                                    if (rd > 140 && bl > 100 && rd > gr + 25 && bl > gr + 10) pnk++
-                                    if (rd + gr + bl >= 600) hi++
+                                    tot++; if (rd + gr + bl >= 600) hi++
                                 }
                             }
                             xx += 2
@@ -240,15 +271,10 @@ class CaptureService : Service() {
                         yy += 2
                     }
                     if (tot == 0) continue
-                    if (roi.weapon) {
-                        ratio = hi.toFloat() / tot
-                        isActive = ratio >= max(0.32f, threshold + 0.08f)
-                        isReset = ratio <= max(0.20f, threshold - 0.05f)
-                    } else {
-                        ratio = pnk.toFloat() / tot
-                        isActive = ratio >= max(0.32f, threshold)
-                        isReset = ratio <= max(0.16f, threshold * 0.55f)
-                    }
+                    ratio = hi.toFloat() / tot
+                    val onTh = max(0.22f, threshold)
+                    isActive = ratio >= onTh
+                    isReset = ratio <= max(0.10f, onTh * 0.5f)
                 }
 
                 val isArmed = armed[roi.id] ?: true
@@ -257,11 +283,12 @@ class CaptureService : Service() {
                 else confirmCount[roi.id] = 0
 
                 val pct = (ratio * 100).toInt()
-                metrics[roi.id] = "${roi.shortLabel}${pct}%${if (isActive) "●" else if (!(armed[roi.id] ?: true)) "·" else ""}"
+                val dot = if (isActive) "●" else if (!(armed[roi.id] ?: true)) "·" else ""
+                metrics[roi.id] = if (roi.head) "${roi.shortLabel}$pct/${(headBlueRatio * 100).toInt()}%$dot" else "${roi.shortLabel}${pct}%$dot"
 
                 val last = lastTap[roi.id] ?: 0L
                 val cd = if (roi.head) max(cooldown, 4000L) else cooldown
-                val headRetry = roi.head && ratio >= 0.90f && now - last >= 12000L
+                val headRetry = roi.head && headFullForRetry && now - last >= 15000L
                 val blocked = roi.weapon && pendingReturnRunnable != null
                 if ((isArmed || headRetry) && (confirmCount[roi.id] ?: 0) >= 2 && now - last >= cd &&
                     now - lastAnyTap >= 400L && !(roi.weapon && weaponTapped) && !blocked
@@ -483,6 +510,7 @@ class CaptureService : Service() {
         val wm = getSystemService(WindowManager::class.java)
         markers.forEach { try { wm.removeView(it) } catch (_: Exception) {} }; markers.clear()
         gaugeBox?.let { try { wm.removeView(it) } catch (_: Exception) {} }; gaugeBox = null
+        orbBox?.let { try { wm.removeView(it) } catch (_: Exception) {} }; orbBox = null
     }
 
     private fun refreshMarkers() {
@@ -495,14 +523,29 @@ class CaptureService : Service() {
         fun updateGauge(h: Roi) {
             val gx0 = ((h.x + RoiStore.GAUGE_DX_START) * screenW).toInt()
             val gx1 = ((h.x + RoiStore.GAUGE_DX_END) * screenW).toInt()
-            val gy0 = ((h.y + RoiStore.GAUGE_DY - RoiStore.GAUGE_HALF_H) * screenH).toInt()
-            val gy1 = ((h.y + RoiStore.GAUGE_DY + RoiStore.GAUGE_HALF_H) * screenH).toInt()
-            val gw = max(20, gx1 - gx0); val gh = max(12, gy1 - gy0)
+            val gy0 = ((h.y + RoiStore.GAUGE_DY - GAUGE_CORE_HALF_H) * screenH).toInt()
+            val gy1 = ((h.y + RoiStore.GAUGE_DY + GAUGE_CORE_HALF_H) * screenH).toInt()
+            val gw = max(20, gx1 - gx0); val gh = max(6, gy1 - gy0)
             val v = gaugeBox ?: View(this).apply {
-                background = GradientDrawable().apply { setColor(0x2200E5FF); setStroke(max(2, dp(1.5f)), 0xFF00E5FF.toInt()) }
+                background = GradientDrawable().apply { setColor(0x2200E5FF); setStroke(max(2, dp(1.2f)), 0xFF00E5FF.toInt()) }
             }.also { gaugeBox = it; wm.addView(it, overlayParams(gx0, gy0, gw, gh, false)) }
             val p = v.layoutParams as WindowManager.LayoutParams
             p.x = gx0; p.y = gy0; p.width = gw; p.height = gh
+            try { wm.updateViewLayout(v, p) } catch (_: Exception) {}
+        }
+
+    
+        fun updateOrb(r: Roi) {
+            val ox0 = ((r.x - ORB_HALF_W) * screenW).toInt()
+            val ox1 = ((r.x + ORB_HALF_W) * screenW).toInt()
+            val oy0 = ((r.y + ORB_DY_TOP) * screenH).toInt()
+            val oy1 = ((r.y + ORB_DY_BOT) * screenH).toInt()
+            val ow = max(14, ox1 - ox0); val oh = max(14, oy1 - oy0)
+            val v = orbBox ?: View(this).apply {
+                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0x22FF4081); setStroke(max(2, dp(1.2f)), 0xFFFF4081.toInt()) }
+            }.also { orbBox = it; wm.addView(it, overlayParams(ox0, oy0, ow, oh, false)) }
+            val p = v.layoutParams as WindowManager.LayoutParams
+            p.x = ox0; p.y = oy0; p.width = ow; p.height = oh
             try { wm.updateViewLayout(v, p) } catch (_: Exception) {}
         }
 
@@ -526,11 +569,10 @@ class CaptureService : Service() {
                         p.x = (sx + (ev.rawX - dx).toInt()).coerceIn(-sz / 2, screenW - sz / 2)
                         p.y = (sy + (ev.rawY - dy).toInt()).coerceIn(-sz / 2, screenH - sz / 2)
                         wm.updateViewLayout(tv, p)
-                        if (roi.head) {
-                            roi.x = ((p.x + sz / 2).toFloat() / screenW).coerceIn(0f, 1f)
-                            roi.y = ((p.y + sz / 2).toFloat() / screenH).coerceIn(0f, 1f)
-                            updateGauge(roi)
-                        }
+                        roi.x = ((p.x + sz / 2).toFloat() / screenW).coerceIn(0f, 1f)
+                        roi.y = ((p.y + sz / 2).toFloat() / screenH).coerceIn(0f, 1f)
+                        if (roi.head) updateGauge(roi)
+                        if (roi.id == "purple_big") updateOrb(roi)
                         true
                     }
                     MotionEvent.ACTION_UP -> {
@@ -538,6 +580,7 @@ class CaptureService : Service() {
                         roi.y = ((p.y + sz / 2).toFloat() / screenH).coerceIn(0f, 1f)
                         RoiStore.save(this, rois)
                         if (roi.head) updateGauge(roi)
+                        if (roi.id == "purple_big") updateOrb(roi)
                         LogBus.add("${roi.label} 저장 x${"%.3f".format(roi.x)} y${"%.3f".format(roi.y)}")
                         true
                     }
@@ -546,6 +589,7 @@ class CaptureService : Service() {
             }
             markers.add(tv); wm.addView(tv, p)
             if (roi.head) updateGauge(roi)
+            if (roi.id == "purple_big") updateOrb(roi)
         }
     }
 
@@ -569,6 +613,10 @@ class CaptureService : Service() {
         const val ACTION_STOP = "stop"
         const val ACTION_ADJUST = "adjust"
         const val ACTION_RELOAD_OVERLAY = "reload_overlay"
+        private const val GAUGE_CORE_HALF_H = 0.0025f
+        private const val ORB_HALF_W = 0.012f
+        private const val ORB_DY_TOP = -0.072f
+        private const val ORB_DY_BOT = -0.046f
         @Volatile var instance: CaptureService? = null
     }
 }
