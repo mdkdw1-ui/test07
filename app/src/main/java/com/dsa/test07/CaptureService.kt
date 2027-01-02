@@ -6,10 +6,13 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -19,12 +22,12 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
@@ -76,9 +79,11 @@ class CaptureService : Service() {
     private var overlayRoot: LinearLayout? = null
     private var overlayParamsRef: WindowManager.LayoutParams? = null
     private var statusView: TextView? = null
-    private var pauseBtn: Button? = null
+    private var statusDetail: TextView? = null
+    private var pauseBtn: TextView? = null
+    private var adjustBtn: TextView? = null
     private var extraPanel: LinearLayout? = null
-    private var collapseBtn: Button? = null
+    private var collapseBtn: TextView? = null
     private var expanded = false
     private val markerViews = mutableListOf<View>()
 
@@ -101,6 +106,7 @@ class CaptureService : Service() {
         if (intent?.action == ACTION_ADJUST) {
             adjusting = !adjusting
             refreshMarkers()
+            updateAdjustUi()
             return START_STICKY
         }
         if (running) return START_STICKY
@@ -539,7 +545,7 @@ class CaptureService : Service() {
     }
 
     private fun updateStatus(text: String) {
-        mainHandler.post { statusView?.text = text }
+        mainHandler.post { statusDetail?.text = text }
     }
 
     private fun dp(v: Float): Int =
@@ -566,124 +572,171 @@ class CaptureService : Service() {
             removeOverlay()
             val wm = getSystemService(WindowManager::class.java)
             val pos = RoiStore.overlayPos(this) ?: (dp(20f) to dp(16f))
+            val scale = RoiStore.overlayScale(this).coerceIn(0.5f, 1.5f)
+            val panelAlpha = RoiStore.overlayAlpha(this).coerceIn(0.2f, 1f)
+
+            // 오버레이 크기 설정(scale)을 모든 치수·글자에 반영한다.
+            fun sd(v: Float): Int = max(1, (dp(v) * scale).roundToInt())
+            fun ss(v: Float): Float = max(8f, v * scale)
+
+            fun rounded(fill: Int, radius: Float, strokeW: Float = 0f, strokeColor: Int = 0): GradientDrawable =
+                GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = radius
+                    setColor(fill)
+                    if (strokeW > 0f) setStroke(max(1, strokeW.roundToInt()), strokeColor)
+                }
+
+            // 고정 크기 칩/버튼: 문구가 바뀌어도 폭·높이가 변하지 않는다.
+            fun chip(label: String, fill: Int, textColor: Int, radius: Float, sizeSp: Float): TextView =
+                TextView(this).apply {
+                    text = label
+                    gravity = Gravity.CENTER
+                    includeFontPadding = false
+                    isSingleLine = true
+                    setTextColor(textColor)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    isClickable = true
+                    isFocusable = false
+                    val content = rounded(fill, radius)
+                    val mask = GradientDrawable().apply { cornerRadius = radius; setColor(Color.WHITE) }
+                    background = RippleDrawable(ColorStateList.valueOf(0x40FFFFFF), content, mask)
+                }
+
+            val panelW = sd(260f)
+            val padH = sd(8f)
+            val padV = sd(5f)
+            val rowH = sd(32f)
+            val detailH = sd(17f)
 
             val root = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                alpha = 0.55f
-                setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
+                setPadding(padH, padV, padH, padV)
+                alpha = panelAlpha
                 background = GradientDrawable().apply {
-                    setColor(Color.argb(190, 20, 24, 30))
-                    cornerRadius = dp(10f).toFloat()
-                    setStroke(dp(1f), Color.argb(140, 120, 190, 255))
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = sd(15f).toFloat()
+                    colors = intArrayOf(0xF2161D33.toInt(), 0xF20C1222.toInt())
+                    orientation = GradientDrawable.Orientation.TOP_BOTTOM
+                    setStroke(max(1, sd(1f)), 0x808B9CF0.toInt())
                 }
             }
 
-            fun smallBtn(label: String, bg: Int, action: () -> Unit) = Button(this).apply {
-                text = label
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setAllCaps(false)
-                minWidth = 0
-                minimumWidth = 0
-                minHeight = 0
-                minimumHeight = 0
-                setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
-                background = GradientDrawable().apply {
-                    setColor(bg)
-                    cornerRadius = dp(6f).toFloat()
-                }
-                setOnClickListener { action() }
-            }
-
+            // ── 1행: 상태 칩(드래그 핸들) + 고정 크기 아이콘 버튼 ──
             val topRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-
             val st = TextView(this).apply {
-                text = "● 감지"
-                setTextColor(Color.rgb(160, 255, 190))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setPadding(dp(4f), 0, dp(6f), 0)
+                text = if (paused) "⏸ 정지" else "● 감지"
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                isSingleLine = true
+                setTextColor(if (paused) 0xFFFBBF24.toInt() else 0xFF34D399.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, ss(11f))
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setPadding(sd(3f), 0, sd(3f), 0)
+                background = rounded(0xFF1C2742.toInt(), sd(9f).toFloat(), sd(1f).toFloat(), 0xFF32426B.toInt())
             }
             statusView = st
 
-            val pBtn = smallBtn("Ⅱ", Color.argb(200, 70, 120, 175)) { togglePause() }
-            pauseBtn = pBtn
+            val btnSize = sd(30f)
+            fun ctrlBtn(label: String, fill: Int, color: Int, action: () -> Unit): TextView =
+                chip(label, fill, color, sd(9f).toFloat(), ss(13f)).apply { setOnClickListener { action() } }
 
-            val adjBtn = smallBtn("◎", Color.argb(200, 80, 110, 85)) {
+            val pBtn = ctrlBtn(if (paused) "▶" else "Ⅱ", 0xFF243A5C.toInt(), if (paused) 0xFF34D399.toInt() else 0xFFDBEAFE.toInt()) { togglePause() }
+            pauseBtn = pBtn
+            val adjBtn = ctrlBtn(if (adjusting) "✓" else "◎", 0xFF1E4438.toInt(), if (adjusting) 0xFF6EE7B7.toInt() else 0xFFA7F3D0.toInt()) {
                 adjusting = !adjusting
                 refreshMarkers()
+                updateAdjustUi()
             }
-
-            val colBtn = smallBtn("▼", Color.argb(200, 90, 90, 100)) {
+            adjustBtn = adjBtn
+            val colBtn = ctrlBtn(if (expanded) "▲" else "▼", 0xFF2A3147.toInt(), 0xFFC7D2EA.toInt()) {
                 expanded = !expanded
                 extraPanel?.visibility = if (expanded) View.VISIBLE else View.GONE
                 collapseBtn?.text = if (expanded) "▲" else "▼"
             }
             collapseBtn = colBtn
-
-            val stopBtn = smallBtn("■", Color.argb(210, 185, 70, 70)) {
+            val stopBtn = ctrlBtn("■", 0xFF4A1F2B.toInt(), 0xFFFF9AA8.toInt()) {
                 stopAll()
                 stopSelf()
             }
 
-            val gap = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = dp(4f) }
+            fun btnLp() = LinearLayout.LayoutParams(btnSize, btnSize).apply { leftMargin = sd(4f) }
 
-            topRow.addView(st)
-            topRow.addView(pBtn, gap)
-            topRow.addView(adjBtn, gap)
-            topRow.addView(colBtn, gap)
-            topRow.addView(stopBtn, gap)
-            root.addView(topRow)
+            val dragSpace = View(this)
+            topRow.addView(st, LinearLayout.LayoutParams(sd(56f), sd(26f)))
+            topRow.addView(dragSpace, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+            topRow.addView(pBtn, btnLp())
+            topRow.addView(adjBtn, btnLp())
+            topRow.addView(colBtn, btnLp())
+            topRow.addView(stopBtn, btnLp())
+            root.addView(topRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, rowH))
 
+            // ── 2행: 고정 폭·고정 높이 상태 줄 (글자 길이가 변해도 창 크기 불변) ──
+            val detail = TextView(this).apply {
+                text = "대기"
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                includeFontPadding = false
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(0xFFE6EDFF.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, ss(11f))
+                typeface = Typeface.MONOSPACE
+                fontFeatureSettings = "tnum"
+            }
+            statusDetail = detail
+            root.addView(detail, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, detailH).apply { topMargin = sd(3f) })
+
+            // ── 3행(펼침): 테스트 버튼 2개 (동일 폭 분할 → 폭 변화 없음) ──
             val extra = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                visibility = View.GONE
-                setPadding(0, dp(4f), 0, 0)
+                visibility = if (expanded) View.VISIBLE else View.GONE
             }
-            val testPurpleBtn = smallBtn("분홍 1.25s", Color.argb(210, 170, 85, 185)) {
-                val pRoi = rois.firstOrNull { it.id == "purple_big" || it.label.contains("분홍") }
-                val svc = TapAccessibilityService.instance
-                if (pRoi != null && svc != null) {
-                    val tx = (pRoi.x + shiftX) * screenW
-                    val ty = pRoi.y * screenH
-                    lastAnyTapAt = System.currentTimeMillis()
-                    gestureBusyUntil = lastAnyTapAt + PURPLE_HOLD_MS + 350L
-                    svc.longPress(tx, ty, PURPLE_HOLD_MS)
+            val testPurpleBtn = chip("분홍 1.25s", 0xFF3A2350.toInt(), 0xFFF0ABFC.toInt(), sd(9f).toFloat(), ss(10.5f)).apply {
+                setOnClickListener {
+                    val pRoi = rois.firstOrNull { it.id == "purple_big" || it.label.contains("분홍") }
+                    val svc = TapAccessibilityService.instance
+                    if (pRoi != null && svc != null) {
+                        val tx = (pRoi.x + shiftX) * screenW
+                        val ty = pRoi.y * screenH
+                        lastAnyTapAt = System.currentTimeMillis()
+                        gestureBusyUntil = lastAnyTapAt + PURPLE_HOLD_MS + 350L
+                        svc.longPress(tx, ty, PURPLE_HOLD_MS)
+                    }
                 }
             }
-            val testLeftBtn = smallBtn("무기좌탭", Color.argb(210, 65, 145, 175)) {
-                val wl = rois.filter { it.weapon }.minByOrNull { it.x }
-                val svc = TapAccessibilityService.instance
-                if (wl != null && svc != null) {
-                    svc.tap((wl.x + shiftX) * screenW, wl.y * screenH)
+            val testLeftBtn = chip("무기좌탭", 0xFF1B3A52.toInt(), 0xFF7DD3FC.toInt(), sd(9f).toFloat(), ss(10.5f)).apply {
+                setOnClickListener {
+                    val wl = rois.filter { it.weapon }.minByOrNull { it.x }
+                    val svc = TapAccessibilityService.instance
+                    if (wl != null && svc != null) {
+                        svc.tap((wl.x + shiftX) * screenW, wl.y * screenH)
+                    }
                 }
             }
-            val infoTxt = TextView(this).apply {
-                text = " 보정${(shiftX * 1000).roundToInt() / 10f}%"
-                setTextColor(Color.rgb(220, 225, 235))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setPadding(dp(6f), dp(3f), 0, 0)
-            }
-            extra.addView(testPurpleBtn)
-            extra.addView(testLeftBtn, gap)
-            extra.addView(infoTxt)
+            val extraH = sd(27f)
+            extra.addView(testPurpleBtn, LinearLayout.LayoutParams(0, extraH, 1f))
+            extra.addView(testLeftBtn, LinearLayout.LayoutParams(0, extraH, 1f).apply { leftMargin = sd(4f) })
             extraPanel = extra
-            root.addView(extra)
+            root.addView(extra, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = sd(4f) })
 
-            val params = overlayParams(
-                pos.first, pos.second,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT
-            )
+            val params = overlayParams(pos.first, pos.second, panelW, WindowManager.LayoutParams.WRAP_CONTENT)
             overlayParamsRef = params
             overlayRoot = root
             attachDrag(root, st, params, wm)
+            attachDrag(root, dragSpace, params, wm)
+            attachDrag(root, detail, params, wm)
             wm.addView(root, params)
+        }
+    }
+
+    private fun updateAdjustUi() {
+        mainHandler.post {
+            adjustBtn?.text = if (adjusting) "✓" else "◎"
+            adjustBtn?.setTextColor(if (adjusting) 0xFF6EE7B7.toInt() else 0xFFA7F3D0.toInt())
         }
     }
 
@@ -722,8 +775,9 @@ class CaptureService : Service() {
             purpleReadyFrames = 0
         }
         pauseBtn?.text = if (paused) "▶" else "Ⅱ"
+        pauseBtn?.setTextColor(if (paused) 0xFF34D399.toInt() else 0xFFDBEAFE.toInt())
         statusView?.text = if (paused) "⏸ 정지" else "● 감지"
-        statusView?.setTextColor(if (paused) Color.rgb(255, 220, 120) else Color.rgb(160, 255, 190))
+        statusView?.setTextColor(if (paused) 0xFFFBBF24.toInt() else 0xFF34D399.toInt())
     }
 
     private fun repositionOverlay() {
@@ -731,8 +785,10 @@ class CaptureService : Service() {
             val v = overlayRoot ?: return@post
             val p = overlayParamsRef ?: return@post
             val wm = getSystemService(WindowManager::class.java)
-            p.x = p.x.coerceIn(0, max(0, screenW - dp(120f)))
-            p.y = p.y.coerceIn(0, max(0, screenH - dp(40f)))
+            val vw = if (v.width > 0) v.width else dp(160f)
+            val vh = if (v.height > 0) v.height else dp(40f)
+            p.x = p.x.coerceIn(0, max(0, screenW - vw))
+            p.y = p.y.coerceIn(0, max(0, screenH - vh))
             wm.updateViewLayout(v, p)
         }
     }
@@ -843,6 +899,12 @@ class CaptureService : Service() {
         overlayRoot?.let { runCatching { wm.removeView(it) } }
         overlayRoot = null
         overlayParamsRef = null
+        statusView = null
+        statusDetail = null
+        pauseBtn = null
+        adjustBtn = null
+        collapseBtn = null
+        extraPanel = null
     }
 
     private fun stopAll() {
