@@ -85,6 +85,7 @@ class CaptureService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, handler
         )
         running = true; paused = false; adjusting = false; instance = this
+        lastAnyTap = System.currentTimeMillis()
         reader?.setOnImageAvailableListener({ r -> onFrame(r) }, handler)
         showOverlayButton()
         LogBus.add("감지 시작 ${screenW}x$screenH")
@@ -152,7 +153,7 @@ class CaptureService : Service() {
                 if (!roi.enabled) { confirmCount[roi.id] = 0; armed[roi.id] = true; continue }
                 val ratio: Float; val isActive: Boolean; val isReset: Boolean
                 var headBlueRatio = 0f; var lR = 0f; var rR = 0f
-                var purpleBanned = false
+                var purpleBanned = false; var purpleCool = false
                 val isPurple = !roi.head && !roi.weapon
 
                 if (roi.head) {
@@ -211,6 +212,7 @@ class CaptureService : Service() {
                     isActive = ratio >= 0.96f && lR >= 0.95f && rR >= 0.95f && headBlueRatio >= 0.40f
                     isReset = ratio <= 0.20f || (ratio <= 0.40f && headBlueRatio <= 0.25f)
                 } else if (isPurple) {
+                    // 1) 위쪽 순수 분홍 halo만 측정 (흰빛/데미지 숫자 오탐 제거)
                     val x0 = max(0, ((roi.x - ORB_HALF_W) * w).toInt())
                     val x1 = min(w - 1, ((roi.x + ORB_HALF_W) * w).toInt())
                     val y0 = max(0, ((roi.y + ORB_DY_TOP) * h).toInt())
@@ -226,15 +228,16 @@ class CaptureService : Service() {
                                 val gr = buf.get(i + 1).toInt() and 0xFF
                                 val bl = buf.get(i + 2).toInt() and 0xFF
                                 ot++
-                                if ((rd > 150 && bl > 120 && rd > gr + 20 && bl > gr + 10) || (rd > 210 && gr > 180 && bl > 200)) op++
+                                if (rd > 150 && bl > 120 && rd > gr + 20 && bl > gr + 10) op++
                             }
                             xx++
                         }
                         yy++
                     }
+                    // 2) 가운데 빨간 금지(⊘) 및 쿨타임 어두움(31분 등) 동시 검사
                     val cx = (roi.x * w).toInt(); val cy = (roi.y * h).toInt()
                     val rad = max(10, (min(w, h) * 0.030f).toInt()); val rad2 = rad * rad
-                    var bt = 0; var br = 0
+                    var bt = 0; var br = 0; var bp = 0; var bd = 0
                     var by = max(0, cy - rad); val byEnd = min(h - 1, cy + rad)
                     while (by <= byEnd) {
                         val dy = by - cy; val dy2 = dy * dy
@@ -249,17 +252,20 @@ class CaptureService : Service() {
                                     val bl = buf.get(i + 2).toInt() and 0xFF
                                     bt++
                                     if (rd > 145 && gr < 110 && bl < 115 && rd - gr > 75 && rd - bl > 65) br++
+                                    if (rd > 170 && bl > 150 && rd > gr + 25 && bl > gr + 15) bp++
+                                    if (rd + gr + bl < 315) bd++
                                 }
                             }
                             bx++
                         }
                         by++
                     }
-                    if (ot == 0) continue
+                    if (ot == 0 || bt == 0) continue
                     ratio = op.toFloat() / ot
-                    purpleBanned = bt > 0 && br.toFloat() / bt >= 0.08f
-                    isActive = !purpleBanned && ratio >= 0.35f
-                    isReset = purpleBanned || ratio <= 0.20f
+                    purpleBanned = br.toFloat() / bt >= 0.08f
+                    purpleCool = !purpleBanned && (bp.toFloat() / bt < 0.25f || bd.toFloat() / bt > 0.10f)
+                    isActive = !purpleBanned && !purpleCool && ratio >= 0.35f
+                    isReset = purpleBanned || purpleCool || ratio <= 0.18f
                 } else {
                     val cx = (roi.x * w).toInt(); val cy = (roi.y * h).toInt()
                     val outerR = max(13, (min(w, h) * 0.040f).toInt())
@@ -299,7 +305,7 @@ class CaptureService : Service() {
                 val dot = if (isActive) "●" else if (!(armed[roi.id] ?: true)) "·" else ""
                 metrics[roi.id] = when {
                     roi.head -> "${roi.shortLabel}$pct/${(headBlueRatio * 100).toInt()}%$dot"
-                    isPurple -> "${roi.shortLabel}${pct}%${if (purpleBanned) "⊘" else dot}"
+                    isPurple -> "${roi.shortLabel}${pct}%${if (purpleBanned) "⊘" else if (purpleCool) "쿨" else dot}"
                     else -> "${roi.shortLabel}${pct}%$dot"
                 }
 
@@ -307,28 +313,35 @@ class CaptureService : Service() {
                 val cd = if (roi.head) max(cooldown, 4000L) else cooldown
                 val needFrames = if (roi.head) 3 else 2
                 val headRetry = roi.head && ratio >= 0.98f && lR >= 0.98f && rR >= 0.98f && headBlueRatio >= 0.45f && now - last >= 30000L
-                val purpleRetry = isPurple && !purpleBanned && ratio >= 0.45f && now - last >= 5000L
+                val purpleRetry = isPurple && !purpleBanned && !purpleCool && ratio >= 0.42f && now - last >= 4500L
                 val blocked = roi.weapon && pendingReturnRunnable != null
 
                 if ((isArmed || headRetry || purpleRetry) && (confirmCount[roi.id] ?: 0) >= needFrames &&
                     now - last >= cd && now - lastAnyTap >= 400L && !(roi.weapon && weaponTapped) && !blocked
                 ) {
                     val tag = if (purpleRetry && !isArmed) "(재시도)" else if (headRetry && !isArmed) "(재확인)" else ""
-                    armed[roi.id] = false; confirmCount[roi.id] = 0; lastTap[roi.id] = now
-                    lastAnyTap = if (isPurple) now + 1400L else now
+                    armed[roi.id] = false; confirmCount[roi.id] = 0; lastTap[roi.id] = now; lastAnyTap = now
                     if (roi.weapon) weaponTapped = true
                     val tx = roi.x * screenW; val ty = roi.y * screenH; val ret = roi.returnToLeft
                     mainHandler.post {
                         val svc = TapAccessibilityService.instance
                         if (svc == null) LogBus.add("${roi.label} 감지(접근성 꺼짐)")
-                        else if (isPurple) {
-                            svc.longPress(tx, ty, PURPLE_HOLD_MS)
-                            LogBus.add("${roi.label} 길게누름$tag ($pct%)")
-                        } else {
+                        else {
+                            // 팝업 방지를 위해 분홍 포함 모든 버튼은 짧은 탭 사용
                             svc.tap(tx, ty); LogBus.add("${roi.label} 눌림$tag ($pct%)")
                             if (ret) scheduleReturnToLeft(rois)
                         }
                     }
+                }
+            }
+
+            // 60초 동안 아무 탭이 없으면 빈 배경을 1회 탭하여 화면 보호기 방지
+            if (lastAnyTap > 0L && now - lastAnyTap >= KEEP_ALIVE_MS) {
+                lastAnyTap = now
+                val kx = screenW * KEEP_ALIVE_X; val ky = screenH * KEEP_ALIVE_Y
+                mainHandler.post {
+                    val svc = TapAccessibilityService.instance
+                    if (svc != null) { svc.tap(kx, ky); LogBus.add("화면유지 탭 (60초)") }
                 }
             }
 
@@ -399,10 +412,10 @@ class CaptureService : Service() {
         val expanded = RoiStore.overlayExpanded(this)
 
         fun miniBtn(label: String, color: Int, action: () -> Unit) = Button(this).apply {
-            text = label; setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f * scale)
+            text = label; setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f * scale)
             setTypeface(typeface, Typeface.BOLD); setTextColor(color); isAllCaps = false
             minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
-            setPadding(sdp(6f), sdp(2f), sdp(6f), sdp(2f))
+            setPadding(sdp(7f), sdp(2f), sdp(7f), sdp(2f))
             background = GradientDrawable().apply {
                 setColor(0x66000000); cornerRadius = sdp(6f).toFloat(); setStroke(max(1, dp(0.8f)), 0x55FFFFFF)
             }
@@ -410,8 +423,8 @@ class CaptureService : Service() {
         }
 
         val status = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f * scale); setTypeface(typeface, Typeface.BOLD)
-            gravity = Gravity.CENTER_VERTICAL or Gravity.START; setPadding(sdp(4f), 0, sdp(4f), 0)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f * scale); setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START; setPadding(sdp(5f), 0, sdp(5f), 0)
             setShadowLayer(3f, 1f, 1f, Color.BLACK)
         }.also { statusTv = it }
         val pause = miniBtn("⏸", 0xFFFFEB3B.toInt()) { togglePause() }.also { pauseBtn = it }
@@ -426,33 +439,30 @@ class CaptureService : Service() {
 
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, sdp(26f)))
+            addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, sdp(30f)))
             listOf(pause, adjust, fold, stop).forEach { b ->
-                addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, sdp(26f)).apply { leftMargin = sdp(3f) })
+                addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, sdp(30f)).apply { leftMargin = sdp(3f) })
             }
         }
         val metricsView = TextView(this).apply {
-            text = "수치 대기"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f * scale)
-            setTextColor(0xF0FFFFFF.toInt()); gravity = Gravity.CENTER
-            setPadding(sdp(2f), sdp(3f), sdp(2f), sdp(2f)); setShadowLayer(2f, 1f, 1f, Color.BLACK)
+            text = "수치 대기"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f * scale)
+            setTextColor(0xF5FFFFFF.toInt()); gravity = Gravity.CENTER
+            setPadding(sdp(3f), sdp(4f), sdp(3f), sdp(3f)); setShadowLayer(2f, 1f, 1f, Color.BLACK)
         }.also { metricsTv = it }
-        val tapTest = miniBtn("분홍 1.25초 테스트", 0xFF80D8FF.toInt()) {
+        val tapTest = miniBtn("분홍 탭테스트", 0xFF80D8FF.toInt()) {
             val svc = TapAccessibilityService.instance
             val t = RoiStore.load(this).firstOrNull { it.id == "purple_big" }
-            if (svc == null) LogBus.add("길게누름 테스트 실패: 접근성 꺼짐")
-            else if (t != null) {
-                svc.longPress(t.x * screenW, t.y * screenH, PURPLE_HOLD_MS)
-                LogBus.add("길게누름 테스트: ${t.label}")
-            }
+            if (svc == null) LogBus.add("탭 테스트 실패: 접근성 꺼짐")
+            else if (t != null) { svc.tap(t.x * screenW, t.y * screenH); LogBus.add("탭 테스트: ${t.label}") }
         }
         val detail = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; visibility = if (expanded) View.VISIBLE else View.GONE
             addView(metricsView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-            addView(tapTest, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, sdp(24f)).apply { topMargin = sdp(2f) })
+            addView(tapTest, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, sdp(28f)).apply { topMargin = sdp(2f) })
         }.also { detailBox = it }
 
         val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(sdp(5f), sdp(3f), sdp(5f), sdp(3f))
+            orientation = LinearLayout.VERTICAL; setPadding(sdp(6f), sdp(4f), sdp(6f), sdp(4f))
             alpha = RoiStore.overlayAlpha(this@CaptureService)
             background = GradientDrawable().apply {
                 setColor(0xB0101418.toInt()); cornerRadius = sdp(10f).toFloat(); setStroke(max(1, dp(1f)), 0x66FFFFFF)
@@ -523,13 +533,13 @@ class CaptureService : Service() {
 
     private fun togglePause() {
         paused = !paused
-        if (paused) cancelPendingReturn() else { armed.clear(); confirmCount.clear(); lastTap.clear() }
+        if (paused) cancelPendingReturn() else { armed.clear(); confirmCount.clear(); lastTap.clear(); lastAnyTap = System.currentTimeMillis() }
         updateStatusText(); LogBus.add(if (paused) "일시멈춤" else "감지 재개")
     }
 
     private fun toggleAdjust() {
         adjusting = !adjusting
-        if (adjusting) cancelPendingReturn() else { armed.clear(); confirmCount.clear() }
+        if (adjusting) cancelPendingReturn() else { armed.clear(); confirmCount.clear(); lastAnyTap = System.currentTimeMillis() }
         updateStatusText(); refreshMarkers()
     }
 
@@ -580,12 +590,12 @@ class CaptureService : Service() {
             val fc = when { !roi.enabled -> 0x11000000; roi.head -> 0x2200E5FF; roi.weapon -> 0x22FFCA28; else -> 0x22FF4081 }
             val tv = TextView(this).apply {
                 text = if (roi.enabled) "${roi.shortLabel}\n+" else "${roi.shortLabel}(끔)"
-                setTextColor(Color.WHITE); setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
+                setTextColor(Color.WHITE); setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
                 setTypeface(typeface, Typeface.BOLD); setShadowLayer(4f, 1f, 1f, Color.BLACK)
                 background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(fc); setStroke(max(2, dp(1.5f)), sc) }
                 gravity = Gravity.CENTER
             }
-            val sz = if (roi.head || roi.id == "purple_big") dp(38f) else dp(32f)
+            val sz = if (roi.head || roi.id == "purple_big") dp(40f) else dp(34f)
             val p = overlayParams((roi.x * screenW).toInt() - sz / 2, (roi.y * screenH).toInt() - sz / 2, sz, sz, true)
             var dx = 0f; var dy = 0f; var sx = 0; var sy = 0
             tv.setOnTouchListener { _, ev ->
@@ -643,10 +653,9 @@ class CaptureService : Service() {
         private const val ORB_HALF_W = 0.015f
         private const val ORB_DY_TOP = -0.074f
         private const val ORB_DY_BOT = -0.044f
-        private const val PURPLE_HOLD_MS = 1250L
-        private const val PURPLE_DRAG_MS = 200L
-        private const val ENEMY_TARGET_X = 0.52f
-        private const val ENEMY_TARGET_Y = 0.48f
+        private const val KEEP_ALIVE_MS = 60_000L
+        private const val KEEP_ALIVE_X = 0.30f
+        private const val KEEP_ALIVE_Y = 0.20f
         @Volatile var instance: CaptureService? = null
     }
 }
