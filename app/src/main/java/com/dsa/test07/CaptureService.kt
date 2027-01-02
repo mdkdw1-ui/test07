@@ -47,7 +47,7 @@ class CaptureService : Service() {
     private var capW = 0
     private var capH = 0
 
-    @Volatile private var running = false
+    @Volatile var running = false
     @Volatile private var paused = false
     @Volatile private var adjusting = false
     @Volatile private var shiftX = 0f
@@ -89,6 +89,14 @@ class CaptureService : Service() {
             stopAll()
             stopSelf()
             return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_RELOAD_OVERLAY) {
+            rois = RoiStore.load(this)
+            if (running) {
+                showOverlayButton()
+                if (adjusting) refreshMarkers()
+            }
+            return START_STICKY
         }
         if (intent?.action == ACTION_ADJUST) {
             adjusting = !adjusting
@@ -863,6 +871,7 @@ class CaptureService : Service() {
     companion object {
         const val ACTION_STOP = "stop"
         const val ACTION_ADJUST = "adjust"
+        const val ACTION_RELOAD_OVERLAY = "reload_overlay"
         private const val FRAME_INTERVAL_MS = 350L
         private const val PURPLE_ORB_THRESH = 0.28f
         private const val PURPLE_HOLD_MS = 1250L
